@@ -1,5 +1,5 @@
 //! Installed fonts, read by fontdb: on Linux from the directories
-//! fontconfig's config names, on macOS from the system's font folders.
+//! fontconfig's config names, on macOS and iOS from the system's font folders.
 
 use std::collections::HashSet;
 use std::path::PathBuf;

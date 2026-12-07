@@ -1235,7 +1235,7 @@ impl<H: Host> App<H> {
                     blinking: false,
                 });
             }
-            overlay::mark_matches(&mut snapshot);
+            snapshot.mark_matches();
             if *id == focused_id {
                 self.draw_overlay(&mut snapshot, has_keys);
             }
@@ -3763,12 +3763,15 @@ impl<H: Host> App<H> {
             if let Some((i, on_close)) = self.tab_hit(x, y) {
                 match button {
                     MouseButton::Left if on_close => self.ask_close_tab(i),
-                    // The window drags by its tabs too.
+                    // The window drags by its tabs too, unless it's a quake
+                    // window kept in place.
                     MouseButton::Left => {
                         self.activate_tab(i);
-                        self.host.capture(true);
-                        self.tab_press = Some((x, y));
-                        return;
+                        if !self.host.quake() || self.settings.config.quake.movable {
+                            self.host.capture(true);
+                            self.tab_press = Some((x, y));
+                            return;
+                        }
                     }
                     MouseButton::Middle => self.ask_close_tab(i),
                     MouseButton::Right => self.new_tab_menu(),

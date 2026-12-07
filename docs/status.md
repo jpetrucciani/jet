@@ -4,7 +4,7 @@ Powerline-style segments about the focused pane: who and where you are, what's r
 
 ## Setting it up
 
-In `config.toml` (`~/.jet/config.toml`, else `%APPDATA%\jet\config.toml` on Windows or `$XDG_CONFIG_HOME/jet/config.toml` on Linux); it hot-reloads, so save and look.
+In `config.toml` (`~/.jet/config.toml`, else `%APPDATA%\jet\config.toml` on Windows or `$XDG_CONFIG_HOME/jet/config.toml` / `~/.config/jet/config.toml` on Linux and macOS); it hot-reloads, so save and look.
 
 ```toml
 [window]
@@ -20,7 +20,7 @@ background = "#5de4c7"
 foreground = "#1b1e28"
 
 [[status.segments]]
-text = " {var.git}"
+text = "{var.git}"
 
 [[status.segments]]
 text = "⎈ {var.k8s}"
@@ -37,7 +37,7 @@ text = "{time}"
 - **Order:** segments show in the order written.
 - **Hiding:** a segment shows only when every field in it has a value. `⎈ {var.k8s}` disappears when no k8s context is set; `{ssh}` shows only while you're connected somewhere.
 - **Colors:** `foreground` and `background` take `#rrggbb`. Unset ones alternate two shades of the bar, so a plain list of segments already looks right.
-- **Braces:** `{{` and `}}` for literal ones. A misspelled field is a config error that names it, shown in the window like any other config error.
+- **Braces:** <span v-pre>`{{` and `}}`</span> for literal ones. A misspelled field is a config error that names it, shown in the window like any other config error.
 
 ### Where it goes
 
@@ -65,9 +65,10 @@ text = "{time}"
 | `{tab}`, `{tabs}`  | The tab's number and how many there are                                                                                                              |
 | `{time}`, `{date}` | Local `HH:MM` and `YYYY-MM-DD`                                                                                                                       |
 | `{progress}`       | `42%` (or `…`) while a program reports progress (OSC 9;4: winget, cargo, PowerShell)                                                                 |
+| `{exit}`           | The last command's exit status when it failed (from OSC 133;D shell integration); empty after a success                                              |
 | `{var.NAME}`       | A user variable your shell or a script set; see below                                                                                                |
 
-- **Program in front:** `{process}`, `{ssh}`, and the fallbacks for `{cwd}`, `{host}` and `{user}` come from looking at the focused pane's newest process once a second. That's how `ssh me@box` shows up with nothing installed on the box. On Windows that's the newest process under the shell; on Linux, the terminal's foreground job.
+- **Program in front:** `{process}`, `{ssh}`, and the fallbacks for `{cwd}`, `{host}` and `{user}` come from looking at the focused pane's newest process once a second. That's how `ssh me@box` shows up with nothing installed on the box. On Windows that's the newest process under the shell; on Linux and macOS, the terminal's foreground job.
 - **Values are per pane:** each split keeps its own title, directory and variables, and the status follows the focus.
 
 ## Sending your own info: user variables
@@ -86,7 +87,7 @@ Also send OSC 7 with the host. Then `{host}`, `{cwd}` and `{dir}` are right on r
 
 ### bash
 
-[`jet-status.bash`](jet-status.bash) sends all of this before each prompt:
+[`jet-status.bash`](https://github.com/jpetrucciani/jet/blob/main/docs/jet-status.bash) sends all of this before each prompt:
 
 | Variable | Value                                                                                    |
 | -------- | ---------------------------------------------------------------------------------------- |
@@ -122,7 +123,7 @@ Then show the ones you want:
 
 ```toml
 [[status.segments]]
-text = " {var.git}"
+text = "{var.git}"
 
 [[status.segments]]
 text = "{var.gitop}"
@@ -146,6 +147,55 @@ text = "⏱ {var.took}"
 [[status.segments]]
 text = "✘ {var.rc}" # only after a failed command
 background = "#d0679d"
+```
+
+### zsh
+
+In `~/.zshrc`, register a `precmd` hook (using `add-zsh-hook`) that reads `.git/HEAD` directly and emits OSC 7 + `SetUserVar` without forking `git` or `kubectl`:
+
+```zsh
+autoload -Uz add-zsh-hook
+
+__jet_set_var() {
+  local val=$(printf '%s' "$2" | base64 | tr -d '\n')
+  printf '\e]1337;SetUserVar=%s=%s\a' "$1" "$val"
+}
+
+__jet_status() {
+  local rc=$?
+  local d=$PWD g="" head="" git=""
+  while [[ -n $d ]]; do
+    if [[ -d $d/.git ]]; then
+      g=$d/.git; break
+    elif [[ -f $d/.git ]]; then
+      read -r g < "$d/.git"
+      g=${g#gitdir: }
+      [[ $g == /* ]] || g="$d/$g"
+      break
+    fi
+    [[ $d == / ]] && break
+    d=${d:h}
+  done
+  if [[ -n $g && -r $g/HEAD ]]; then
+    read -r head < "$g/HEAD"
+    if [[ $head == "ref: refs/heads/"* ]]; then
+      git=${head#ref: refs/heads/}
+    else
+      git=${head[1,7]}
+    fi
+  fi
+  local venv=""
+  [[ -n $VIRTUAL_ENV ]] && venv=${VIRTUAL_ENV:t}
+  local rc_str=""
+  (( rc != 0 )) && rc_str=$rc
+
+  printf '\e]7;file://%s%s\e\\' "${HOST:-$(hostname)}" "$PWD"
+  __jet_set_var git "$git"
+  __jet_set_var venv "$venv"
+  __jet_set_var rc "$rc_str"
+}
+
+add-zsh-hook precmd __jet_status
 ```
 
 ### PowerShell

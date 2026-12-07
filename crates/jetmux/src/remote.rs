@@ -66,6 +66,9 @@ struct Link {
     last_heard: Instant,
     /// Smoothed round trip, in milliseconds.
     srtt: Option<f64>,
+    /// The socket refused a send: it may be one the system has taken back
+    /// (a phone's, while its app was in the background).
+    refused: bool,
 }
 
 impl Link {
@@ -90,6 +93,7 @@ impl Link {
             heard: None,
             last_heard: Instant::now(),
             srtt: None,
+            refused: false,
         })
     }
 
@@ -121,7 +125,10 @@ impl Link {
                 // A full buffer or a network that just went away: the
                 // next send carries the same state.
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+                Err(_) => {
+                    self.refused = true;
+                    break;
+                }
             }
         }
         Ok(())
@@ -292,7 +299,7 @@ fn attach_daemon(
     target: Option<String>,
     size: Size,
 ) -> Result<(UnixStream, String), BoxError> {
-    let mut client = crate::connect_or_start(server)?;
+    let mut client = crate::daemon::connect_or_start(server)?;
     let create = Some(NewSession {
         name: target.clone(),
         size,
@@ -553,21 +560,93 @@ pub struct ConnectArgs {
     pub local: bool,
 }
 
+/// What starts a server for a terminal of `size` when run on the host, as
+/// `program` (which may come with arguments of its own) and its arguments.
+/// It prints the line [`Endpoint::parse`] reads.
+pub fn serve_command(
+    program: &str,
+    server: Option<&str>,
+    size: Size,
+    target: Option<&str>,
+) -> Vec<String> {
+    let mut command: Vec<String> = program.split_whitespace().map(str::to_owned).collect();
+    if let Some(server) = server {
+        command.extend(["-L".into(), server.into()]);
+    }
+    command.push("remote-serve".into());
+    command.extend(["--size".into(), format!("{}x{}", size.cols, size.rows)]);
+    if let Some(target) = target {
+        command.extend(["-t".into(), target.into()]);
+    }
+    command
+}
+
+/// A started server: where it listens, and the key it's spoken to with.
+pub struct Endpoint {
+    peer: SocketAddr,
+    key: Key,
+}
+
+impl Endpoint {
+    /// From what [`serve_command`] printed on `host` (`user@` and all).
+    /// `connect` is a UDP address to use instead of the one that names.
+    pub fn parse(output: &str, host: &str, connect: Option<&str>) -> Result<Self, BoxError> {
+        let banner = output
+            .lines()
+            .find(|line| line.starts_with(BANNER))
+            .ok_or("the remote didn't start a server (is jetmux installed there?)")?;
+        let mut parts = banner.split_whitespace().skip(1);
+        let (ip, port, key) = match (parts.next(), parts.next(), parts.next()) {
+            (Some(ip), Some(port), Some(key)) => (ip, port, key),
+            _ => return Err(format!("bad server banner {banner:?}").into()),
+        };
+        let key = Key::decode(key).ok_or("bad key from the server")?;
+        let endpoint = match connect {
+            Some(addr) => addr.to_owned(),
+            None => {
+                let host = host.rsplit('@').next().unwrap_or(host);
+                let host = if ip == "-" { host } else { ip };
+                format!("{host}:{port}")
+            }
+        };
+        let peer = endpoint
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| format!("can't resolve {endpoint}"))?;
+        Ok(Self { peer, key })
+    }
+}
+
+/// Attach to a started server over UDP and draw on `outer`, a terminal of
+/// `size`, until the session ends or is detached from.
+pub fn attach(
+    endpoint: Endpoint,
+    size: Size,
+    predict: Predict,
+    outer: attach::Outer,
+) -> Result<attach::Outcome, BoxError> {
+    let (ui, proxy) = StdUnixStream::pair()?;
+    let thread = std::thread::Builder::new()
+        .name("jetmux-remote".into())
+        .spawn(move || {
+            if let Err(e) = run_proxy(proxy, endpoint.peer, &endpoint.key, size, predict) {
+                eprintln!("jetmux remote: {e}");
+            }
+        })?;
+    let outcome = attach::run(ui, outer);
+    let _ = thread.join();
+    outcome
+}
+
 /// `jetmux remote`: start a server over ssh, then attach over UDP.
 pub fn connect(server: &str, args: ConnectArgs) -> Result<(), BoxError> {
     let size = attach::terminal_size();
-    let mut remote: Vec<String> = args
-        .server_command
-        .as_deref()
-        .unwrap_or("jetmux")
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
-    remote.extend(["-L".into(), server.into(), "remote-serve".into()]);
-    remote.extend(["--size".into(), format!("{}x{}", size.cols, size.rows)]);
-    if let Some(target) = &args.target {
-        remote.extend(["-t".into(), target.clone()]);
-    }
+    let remote = serve_command(
+        args.server_command.as_deref().unwrap_or("jetmux"),
+        Some(server),
+        size,
+        args.target.as_deref(),
+    );
     let mut command = if args.local {
         let mut c = Command::new(&remote[0]);
         c.args(&remote[1..]);
@@ -591,39 +670,10 @@ pub fn connect(server: &str, args: ConnectArgs) -> Result<(), BoxError> {
         .lines()
         .map_while(Result::ok)
         .find(|line| line.starts_with(BANNER))
-        .ok_or("the remote didn't start a server (is jetmux installed there?)")?;
+        .unwrap_or_default();
     child.wait()?;
-    let mut parts = banner.split_whitespace().skip(1);
-    let (ip, port, key) = match (parts.next(), parts.next(), parts.next()) {
-        (Some(ip), Some(port), Some(key)) => (ip, port, key),
-        _ => return Err(format!("bad server banner {banner:?}").into()),
-    };
-    let key = Key::decode(key).ok_or("bad key from the server")?;
-    let endpoint = match &args.connect {
-        Some(addr) => addr.clone(),
-        None => {
-            let host = args.host.rsplit('@').next().unwrap_or(&args.host);
-            let host = if ip == "-" { host } else { ip };
-            format!("{host}:{port}")
-        }
-    };
-    let peer = endpoint
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| format!("can't resolve {endpoint}"))?;
-
-    let (ui, proxy) = StdUnixStream::pair()?;
-    let predict = args.predict;
-    let thread = std::thread::Builder::new()
-        .name("jetmux-remote".into())
-        .spawn(move || {
-            if let Err(e) = run_proxy(proxy, peer, &key, size, predict) {
-                eprintln!("jetmux remote: {e}");
-            }
-        })?;
-    let outcome = attach::run(ui);
-    let _ = thread.join();
-    match outcome? {
+    let endpoint = Endpoint::parse(&banner, &args.host, args.connect.as_deref())?;
+    match attach(endpoint, size, args.predict, attach::Outer::Tty)? {
         attach::Outcome::Detached => println!("[detached from {}]", args.host),
         attach::Outcome::Exited => println!("[exited]"),
         attach::Outcome::Disconnected | attach::Outcome::Reconnect => {
@@ -851,7 +901,7 @@ impl Proxy {
     }
 
     /// Tell the user when the server's gone quiet, and try a fresh port
-    /// in case a NAT forgot us.
+    /// in case a NAT forgot us or the system took the socket back.
     fn keep_alive(&mut self, poll: &mut Poll) -> io::Result<()> {
         let quiet = self.link.last_heard.elapsed();
         if quiet > QUIET && self.last_notice.elapsed() >= Duration::from_secs(1) {
@@ -859,11 +909,13 @@ impl Proxy {
             let msg = format!("no contact with the server for {}s", quiet.as_secs());
             self.send_ui(&ServerMsg::Message(msg));
         }
-        if quiet > REBIND
-            && self.last_rebind.elapsed() > REBIND
+        let stale = quiet > REBIND && self.last_rebind.elapsed() > REBIND;
+        let refused = self.link.refused && self.last_rebind.elapsed() > HEARTBEAT;
+        if (stale || refused)
             && let Some(peer) = self.link.peer
         {
             self.last_rebind = Instant::now();
+            self.link.refused = false;
             poll.registry().deregister(&mut self.link.socket)?;
             self.link.socket = client_socket(peer)?;
             poll.registry()

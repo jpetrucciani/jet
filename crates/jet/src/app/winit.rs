@@ -771,7 +771,8 @@ impl App<Winit> {
         let window = &self.host.window;
         // The quake window has no frame either, so sizes the same way.
         let framed = self.decorations() == Decorations::System && !self.host.quake;
-        if cfg!(target_os = "macos") || framed || window.is_maximized() {
+        let fixed = self.host.quake && !self.settings.config.quake.resizable;
+        if cfg!(target_os = "macos") || framed || fixed || window.is_maximized() {
             return None;
         }
         let edge = (EDGE_DIPS * window.scale_factor()).round() as i32;

@@ -18,6 +18,12 @@ target/
 crates/jetmux-web/web/node_modules/
 crates/jetmux-web/web/dist/
 
+# docs site (VitePress)
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
+
+.agents
 .cursor
 .claude
 .codex

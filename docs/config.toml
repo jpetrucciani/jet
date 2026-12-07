@@ -300,6 +300,10 @@ taskbar = false               # show in the taskbar and Alt+Tab (macOS: the
                               # ignored on Linux)
 over-taskbar = false          # Windows only: x, y, width and height are of
                               # the whole monitor, so it can cover the taskbar
+movable = true                # drag the window by its tab bar; false keeps
+                              # it where [quake] puts it
+resizable = true              # Windows and Linux: size the window by its
+                              # edges; false keeps it the size [quake] gives
 autostart = true              # Windows and macOS: keep `jet quake` running,
                               # started at sign-in (macOS: a launchd agent,
                               # ~/Library/LaunchAgents/dev.jet.quake.plist)

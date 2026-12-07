@@ -2,6 +2,10 @@
 
 What changed in each release of jet and jetmux, newest first. Link to a version by its heading, dots dropped: `CHANGELOG.md#011` is [0.1.1](#011). A release's GitHub notes start with its section here.
 
+## 0.1.9
+
+- `[quake] movable = false` keeps the quake window where `[quake]` puts it: its tab bar no longer drags it. `resizable = false` does the same for its size, on Windows and Linux: its edges no longer size it. Each `[quake.NAME]` can set its own.
+
 ## 0.1.8
 
 - Quick select over a search: Tab in the find bar (or the `quick_select` key) labels the matches in view, and typing a label copies that match. The search ends with it. Not over a jetmux pane.

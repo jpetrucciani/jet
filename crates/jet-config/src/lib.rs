@@ -86,6 +86,10 @@ pub struct Quake {
     /// Windows: place by the whole monitor, covering the taskbar, not its
     /// work area.
     pub over_taskbar: bool,
+    /// Drag the window by its tab bar.
+    pub movable: bool,
+    /// Windows and Linux: size the window by its edges.
+    pub resizable: bool,
     /// The profile its first tab opens; unset: `[shell]`'s.
     pub profile: Option<String>,
     /// Windows and macOS: keep `jet quake` running, started at sign-in and by any jet
@@ -217,6 +221,8 @@ impl Default for Quake {
             always_on_top: true,
             taskbar: false,
             over_taskbar: false,
+            movable: true,
+            resizable: true,
             profile: None,
             autostart: true,
             windows: BTreeMap::new(),

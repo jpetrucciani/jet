@@ -747,3 +747,47 @@ fn write_private(path: &Path, value: &impl serde::Serialize) -> Result<(), Strin
 pub fn no_session(name: &str) -> String {
     format!("no session named {name}")
 }
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A client connected to `server`'s daemon, starting one first if none is
+/// running.
+pub fn connect_or_start(server: &str) -> Result<jetmux_client::Client, Box<dyn std::error::Error>> {
+    match jetmux_client::Client::connect(server) {
+        Ok(client) => return Ok(client),
+        Err(jetmux_client::Error::Io(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let dir = jetmux_client::socket_dir();
+    std::fs::create_dir_all(&dir)?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{server}.log")))?;
+    // Its own process group keeps the daemon clear of the terminal's SIGHUP
+    // and job-control signals.
+    std::os::unix::process::CommandExt::process_group(
+        std::process::Command::new(std::env::current_exe()?)
+            .args(["-L", server, "daemon"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(log),
+        0,
+    )
+    .spawn()?;
+
+    let start = std::time::Instant::now();
+    loop {
+        match jetmux_client::Client::connect(server) {
+            Ok(client) => return Ok(client),
+            Err(e) if start.elapsed() > START_TIMEOUT => {
+                return Err(format!("daemon did not start: {e}").into());
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+}

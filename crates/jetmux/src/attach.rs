@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
 
 use jet_config::status::{Align, Segment, Session};
@@ -26,6 +26,7 @@ use crate::keys::{self, Input, Key, Parser};
 const STDIN: Token = Token(0);
 const SOCKET: Token = Token(1);
 const SIGNALS: Token = Token(2);
+const SIZES: Token = Token(3);
 
 /// Rows scrolled per wheel step in copy mode.
 const WHEEL_ROWS: i32 = 3;
@@ -60,6 +61,65 @@ pub fn known_terminal_size() -> Option<Size> {
     })
 }
 
+/// The terminal the UI is drawn on.
+pub enum Outer {
+    /// This process's own: stdin, stdout, and a signal when it's resized.
+    Tty,
+    /// Another program's, at the far end of a socket (see [`Outer::piped`]).
+    Piped {
+        io: StdUnixStream,
+        size: Size,
+        sizes: StdUnixStream,
+    },
+}
+
+/// The far end of [`Outer::piped`]: what a program that draws the terminal
+/// itself holds.
+pub struct Far {
+    /// Keys go in as a terminal would send them; what to draw comes out.
+    /// Closing it detaches.
+    pub io: StdUnixStream,
+    sizes: StdUnixStream,
+}
+
+impl Far {
+    /// Say the terminal is now this size.
+    pub fn resize(&self, size: Size) -> io::Result<()> {
+        let mut bytes = [0u8; 4];
+        bytes[..2].copy_from_slice(&size.cols.to_le_bytes());
+        bytes[2..].copy_from_slice(&size.rows.to_le_bytes());
+        (&self.sizes).write_all(&bytes)
+    }
+}
+
+impl Outer {
+    /// A terminal of `size` that isn't this process's, and its far end.
+    pub fn piped(size: Size) -> io::Result<(Self, Far)> {
+        let (io, far_io) = StdUnixStream::pair()?;
+        let (sizes, far_sizes) = StdUnixStream::pair()?;
+        let far = Far {
+            io: far_io,
+            sizes: far_sizes,
+        };
+        Ok((Self::Piped { io, size, sizes }, far))
+    }
+
+    fn size(&self) -> Size {
+        match self {
+            Self::Tty => terminal_size(),
+            Self::Piped { size, .. } => *size,
+        }
+    }
+
+    /// Where keys come from.
+    fn input(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tty => rustix::stdio::stdin(),
+            Self::Piped { io, .. } => io.as_fd(),
+        }
+    }
+}
+
 /// Puts the terminal in raw mode and restores it on drop.
 ///
 /// stdin stays blocking: it shares its file description with stdout, and
@@ -87,6 +147,7 @@ impl Drop for TtyGuard {
 }
 
 struct Client {
+    outer: Outer,
     stream: UnixStream,
     decoder: Decoder,
     out: Vec<u8>,
@@ -159,10 +220,11 @@ fn settings(config: &Config) -> Result<(Keymap, Theme, Segments), String> {
     Ok((Keymap::from_config(config)?, config.bar.theme(), segments))
 }
 
-/// Drive an attached session until it ends. `stream` has already received
-/// `Attached`.
-pub fn run(stream: StdUnixStream) -> Result<Outcome, BoxError> {
-    if !rustix::termios::isatty(rustix::stdio::stdin()) {
+/// Drive an attached session on `outer` until it ends. `stream` has already
+/// received `Attached`.
+pub fn run(stream: StdUnixStream, outer: Outer) -> Result<Outcome, BoxError> {
+    let tty = matches!(outer, Outer::Tty);
+    if tty && !rustix::termios::isatty(rustix::stdio::stdin()) {
         return Err("attaching needs a terminal on stdin".into());
     }
     stream.set_nonblocking(true)?;
@@ -179,7 +241,8 @@ pub fn run(stream: StdUnixStream) -> Result<Outcome, BoxError> {
         stream: UnixStream::from_std(stream),
         decoder: Decoder::default(),
         out: Vec::new(),
-        renderer: Renderer::new(terminal_size()),
+        renderer: Renderer::new(outer.size()),
+        outer,
         screen: String::new(),
         parser: Parser::default(),
         layer: Layer::Normal,
@@ -196,7 +259,7 @@ pub fn run(stream: StdUnixStream) -> Result<Outcome, BoxError> {
         local_host,
     };
 
-    let guard = TtyGuard::enter()?;
+    let guard = if tty { Some(TtyGuard::enter()?) } else { None };
     client.renderer.enter(&mut client.screen);
     let result = client.run();
     client.screen.clear();
@@ -209,7 +272,7 @@ pub fn run(stream: StdUnixStream) -> Result<Outcome, BoxError> {
 impl Client {
     fn run(&mut self) -> Result<Outcome, BoxError> {
         let mut poll = Poll::new()?;
-        let stdin_fd = rustix::stdio::stdin().as_raw_fd();
+        let stdin_fd = self.outer.input().as_raw_fd();
         poll.registry()
             .register(&mut SourceFd(&stdin_fd), STDIN, Interest::READABLE)?;
         poll.registry().register(
@@ -217,9 +280,23 @@ impl Client {
             SOCKET,
             Interest::READABLE | Interest::WRITABLE,
         )?;
-        let mut signals = Signals::new([SIGWINCH, SIGTERM, SIGHUP])?;
-        poll.registry()
-            .register(&mut signals, SIGNALS, Interest::READABLE)?;
+        // A terminal of our own says it was resized with a signal; someone
+        // else's sends its sizes.
+        let mut signals = match &self.outer {
+            Outer::Tty => {
+                let mut signals = Signals::new([SIGWINCH, SIGTERM, SIGHUP])?;
+                poll.registry()
+                    .register(&mut signals, SIGNALS, Interest::READABLE)?;
+                Some(signals)
+            }
+            Outer::Piped { sizes, .. } => {
+                sizes.set_nonblocking(true)?;
+                let fd = sizes.as_raw_fd();
+                poll.registry()
+                    .register(&mut SourceFd(&fd), SIZES, Interest::READABLE)?;
+                None
+            }
+        };
 
         let mut events = Events::with_capacity(16);
         let mut buf = vec![0u8; 64 * 1024];
@@ -240,17 +317,22 @@ impl Client {
                     }
                     SIGNALS => {
                         let mut outcome = None;
-                        for signal in signals.pending() {
+                        for signal in signals.iter_mut().flat_map(Signals::pending) {
                             if signal == SIGWINCH {
                                 if let Some(size) = known_terminal_size() {
-                                    self.renderer.resize(size);
-                                    self.send(&ClientMsg::Resize(size))?;
+                                    self.resize(size)?;
                                 }
                             } else {
                                 outcome = Some(Outcome::Disconnected);
                             }
                         }
                         outcome
+                    }
+                    SIZES => {
+                        if let Some(size) = self.sent_size() {
+                            self.resize(size)?;
+                        }
+                        None
                     }
                     _ => None,
                 };
@@ -264,6 +346,26 @@ impl Client {
             self.renderer.set_status(status, &mut self.screen);
             self.draw()?;
         }
+    }
+
+    fn resize(&mut self, size: Size) -> Result<(), BoxError> {
+        self.renderer.resize(size);
+        self.send(&ClientMsg::Resize(size))
+    }
+
+    /// The latest size a piped terminal sent.
+    fn sent_size(&self) -> Option<Size> {
+        let Outer::Piped { sizes, .. } = &self.outer else {
+            return None;
+        };
+        let (mut latest, mut bytes) = (None, [0u8; 4]);
+        while (&*sizes).read_exact(&mut bytes).is_ok() {
+            latest = Some(Size {
+                cols: u16::from_le_bytes([bytes[0], bytes[1]]),
+                rows: u16::from_le_bytes([bytes[2], bytes[3]]),
+            });
+        }
+        latest.filter(|size| size.cols > 0 && size.rows > 0)
     }
 
     fn reload_config(&mut self) {
@@ -374,18 +476,17 @@ impl Client {
         Ok(())
     }
 
-    /// Read everything stdin has buffered. mio is edge-triggered, so loop
-    /// until FIONREAD reports nothing left rather than reading once.
+    /// Read every key that's buffered. mio is edge-triggered, so loop until
+    /// FIONREAD reports nothing left rather than reading once.
     fn read_stdin(&mut self, buf: &mut [u8]) -> Result<Option<Outcome>, BoxError> {
-        let stdin = rustix::stdio::stdin();
         loop {
-            match rustix::io::read(stdin, &mut *buf) {
+            match rustix::io::read(self.outer.input(), &mut *buf) {
                 Ok(0) => return Ok(Some(Outcome::Disconnected)),
                 Ok(n) => {
                     for input in self.parser.parse(&buf[..n]) {
                         self.handle(input)?;
                     }
-                    if rustix::io::ioctl_fionread(stdin)? == 0 {
+                    if rustix::io::ioctl_fionread(self.outer.input())? == 0 {
                         break;
                     }
                 }
@@ -641,15 +742,20 @@ impl Client {
         Ok(())
     }
 
-    /// Write pending screen output. stdout is a blocking tty, so this
-    /// completes the frame before returning.
+    /// Write pending screen output. The terminal blocks, so this completes
+    /// the frame before returning.
     fn draw(&mut self) -> io::Result<()> {
         if self.screen.is_empty() {
             return Ok(());
         }
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(self.screen.as_bytes())?;
-        stdout.flush()?;
+        match &self.outer {
+            Outer::Tty => {
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(self.screen.as_bytes())?;
+                stdout.flush()?;
+            }
+            Outer::Piped { io, .. } => (&*io).write_all(self.screen.as_bytes())?,
+        }
         self.screen.clear();
         Ok(())
     }

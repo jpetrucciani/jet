@@ -1,11 +1,11 @@
 //! Where glyphs the bundled font lacks come from: CJK, emoji, braille,
-//! symbols. On Windows, the installed fonts via DirectWrite; on Linux and
-//! macOS, via fontdb; or a list of font files (what keeps the goldens identical
+//! symbols. On Windows, the installed fonts via DirectWrite; on Linux,
+//! macOS and iOS, via fontdb; or a list of font files (what keeps the goldens identical
 //! everywhere).
 
 #[cfg(windows)]
 mod directwrite;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 mod installed;
 
 use std::path::PathBuf;
@@ -116,7 +116,7 @@ impl FileFallback {
 /// Whether the face has glyphs jet can draw: outlines or color. Bitmap-only
 /// faces (EBDT, Apple's `bdat`, like macOS's NISC18030) map characters but
 /// render nothing.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 fn drawable(bytes: &[u8], index: u32) -> bool {
     FontRef::from_index(bytes, index as usize).is_some_and(|f| {
         [b"glyf", b"CFF ", b"CFF2", b"COLR", b"CBDT", b"sbix"]
@@ -183,11 +183,11 @@ pub fn system_family(name: &str) -> Option<[FontFile; 4]> {
     {
         directwrite::SystemFonts::new().ok()?.family(name)
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
     {
         installed::SystemFonts::new().family(name)
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "ios")))]
     {
         let _ = name;
         None
@@ -202,7 +202,7 @@ pub fn system() -> Box<dyn Fallback> {
         Ok(fonts) => return Box::new(fonts),
         Err(err) => eprintln!("jet: DirectWrite unavailable, no font fallback: {err}"),
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
     if std::env::var_os("JET_FALLBACK_FONTS").is_none() {
         return Box::new(installed::SystemFonts::new());
     }

@@ -1,15 +1,6 @@
-mod attach;
-mod config;
-mod daemon;
-mod keymap;
-mod keys;
-mod remote;
-mod rpc;
-mod session;
-
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use jetmux_client::{Client, RpcClient};
@@ -21,9 +12,9 @@ use jetmux_proto::{ClientMsg, Direction, NewSession, ServerMsg, Size};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::keys::Key;
+use jetmux::keys::Key;
+use jetmux::{attach, config, daemon, remote};
 
-const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a client waits for an upgraded daemon to come back.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DETACHED_SIZE: Size = Size { cols: 80, rows: 24 };
@@ -752,7 +743,7 @@ fn run(cli: Cli) -> Result<(), BoxError> {
         }
         Cmd::Restore => {
             // After a reboot nothing is running yet.
-            connect_or_start(server)?;
+            daemon::connect_or_start(server)?;
             let restored: Restored = rpc_connect(server)?.call_as(Call::ServerRestore {})?;
             if restored.sessions.is_empty() {
                 println!("nothing to restore");
@@ -807,7 +798,7 @@ fn run(cli: Cli) -> Result<(), BoxError> {
                 cwd: current_dir(),
                 ..NewSession::default()
             };
-            let client = connect_or_start(server)?;
+            let client = daemon::connect_or_start(server)?;
             attach_with(
                 server,
                 client,
@@ -837,11 +828,15 @@ fn run(cli: Cli) -> Result<(), BoxError> {
                 ..NewSession::default()
             };
             if detached {
-                connect_or_start(server)?;
+                daemon::connect_or_start(server)?;
                 let created: Created = rpc_connect(server)?.call_as(Call::SessionCreate(spec))?;
                 println!("{}", created.session);
             } else {
-                attach_with(server, connect_or_start(server)?, &ClientMsg::New(spec))?;
+                attach_with(
+                    server,
+                    daemon::connect_or_start(server)?,
+                    &ClientMsg::New(spec),
+                )?;
             }
         }
         Cmd::Up {
@@ -859,7 +854,7 @@ fn run(cli: Cli) -> Result<(), BoxError> {
                 let size = spec.size;
                 attach_with(
                     server,
-                    connect_or_start(server)?,
+                    daemon::connect_or_start(server)?,
                     &ClientMsg::Attach {
                         target: Some(name),
                         size,
@@ -996,7 +991,7 @@ fn attach_with(server: &str, mut client: Client, msg: &ClientMsg) -> Result<(), 
     };
     let mut stream = client.into_stream();
     loop {
-        match attach::run(stream)? {
+        match attach::run(stream, attach::Outer::Tty)? {
             attach::Outcome::Detached => println!("[detached from {session}]"),
             attach::Outcome::Exited => println!("[exited {session}]"),
             attach::Outcome::Disconnected => println!("[lost connection to {session}]"),
@@ -1089,7 +1084,7 @@ fn profile_session(name: &str, profile: &str) -> Result<NewSession, BoxError> {
 
 /// Start session `name` from `profile`, detached, unless it's running.
 fn start_profile(server: &str, name: &str, profile: &str) -> Result<(), BoxError> {
-    connect_or_start(server)?;
+    daemon::connect_or_start(server)?;
     let mut rpc = rpc_connect(server)?;
     let sessions: Vec<SessionInfo> = rpc.call_as(Call::SessionList {})?;
     if !sessions.iter().any(|s| s.name == name) {
@@ -1104,7 +1099,7 @@ fn proxy(server: &str) -> Result<(), BoxError> {
     use std::io::{Read, Write};
     use std::net::Shutdown;
 
-    drop(connect_or_start(server)?);
+    drop(daemon::connect_or_start(server)?);
     let socket = std::os::unix::net::UnixStream::connect(jetmux_client::socket_path(server))?;
     let mut to_daemon = socket.try_clone()?;
     let upstream = std::thread::spawn(move || {
@@ -1132,47 +1127,6 @@ fn proxy(server: &str) -> Result<(), BoxError> {
     // may never close, so the reader thread isn't waited for.
     drop(upstream);
     Ok(())
-}
-
-fn connect_or_start(server: &str) -> Result<Client, BoxError> {
-    match Client::connect(server) {
-        Ok(client) => return Ok(client),
-        Err(jetmux_client::Error::Io(e))
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) => {}
-        Err(e) => return Err(e.into()),
-    }
-
-    let dir = jetmux_client::socket_dir();
-    std::fs::create_dir_all(&dir)?;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(format!("{server}.log")))?;
-    // Its own process group keeps the daemon clear of the terminal's SIGHUP
-    // and job-control signals.
-    std::os::unix::process::CommandExt::process_group(
-        std::process::Command::new(std::env::current_exe()?)
-            .args(["-L", server, "daemon"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(log),
-        0,
-    )
-    .spawn()?;
-
-    let start = Instant::now();
-    loop {
-        match Client::connect(server) {
-            Ok(client) => return Ok(client),
-            Err(e) if start.elapsed() > DAEMON_START_TIMEOUT => {
-                return Err(format!("daemon did not start: {e}").into());
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
 }
 
 #[cfg(test)]

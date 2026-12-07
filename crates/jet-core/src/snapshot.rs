@@ -487,7 +487,47 @@ fn runs(cells: impl Iterator<Item = (u16, u16)>) -> Vec<(u16, Range<u16>)> {
     out
 }
 
+/// Search matches: the current one stands out from the rest.
+const MATCH_BG: Rgb = Rgb {
+    r: 0xe5,
+    g: 0xc0,
+    b: 0x7b,
+};
+const CURRENT_BG: Rgb = Rgb {
+    r: 0xff,
+    g: 0x8c,
+    b: 0x3b,
+};
+const MATCH_FG: Rgb = Rgb {
+    r: 0x1b,
+    g: 0x1e,
+    b: 0x28,
+};
+
 impl Snapshot {
+    /// Color the search matches in view.
+    pub fn mark_matches(&mut self) {
+        let Some(matches) = self.search.take() else {
+            return;
+        };
+        for found in &matches.visible {
+            let Some(line) = self.lines.get_mut(usize::from(found.row)) else {
+                continue;
+            };
+            let mut marked = (**line).clone();
+            let range = usize::from(found.cols.start)..usize::from(found.cols.end);
+            for cell in marked.cells.get_mut(range).unwrap_or_default() {
+                cell.bg = Some(if found.current { CURRENT_BG } else { MATCH_BG });
+                cell.fg = Some(MATCH_FG);
+                cell.flags.set(CellFlags::INVERSE, false);
+                cell.flags.set(CellFlags::SELECTED, false);
+                cell.flags.set(CellFlags::FAINT, false);
+            }
+            *line = Arc::new(marked);
+        }
+        self.search = Some(matches);
+    }
+
     /// The http(s) URL at cell `(x, y)`, following soft wraps. Trailing
     /// punctuation and unbalanced closing brackets aren't part of it, so a
     /// URL ending a sentence or inside parentheses comes out clean.

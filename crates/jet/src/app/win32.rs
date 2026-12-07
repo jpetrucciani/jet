@@ -960,6 +960,9 @@ impl App<Win32> {
     /// The quake window's edges, to size it by; its sizing frame has no
     /// room of its own (see `calc_size`), so they're the client's rim.
     fn quake_edge(&self, lparam: LPARAM) -> After {
+        if !self.settings.config.quake.resizable {
+            return After::Result(HTCLIENT as isize);
+        }
         let mut at = POINT {
             x: i32::from((lparam.0 & 0xFFFF) as u16 as i16),
             y: i32::from(((lparam.0 >> 16) & 0xFFFF) as u16 as i16),
