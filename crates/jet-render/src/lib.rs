@@ -11,8 +11,8 @@ use jet_font::{Atlas, CellMetrics, Fonts};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
-use crate::frame::GlyphInstance;
 pub use crate::frame::{Frame, Quad, Selection};
+use crate::frame::{GlyphInstance, QuadInstance, TextGlyphInstance, pack_rgba};
 
 #[derive(Debug)]
 pub enum Error {
@@ -82,7 +82,11 @@ impl Gpu {
     ) -> Result<Self, Error> {
         let request = |fallback| {
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
+                // Prefer the integrated GPU on hybrid laptops: a 2D terminal
+                // runs at high refresh on any iGPU without waking a discrete
+                // GPU (saving cold-start latency, battery, and cross-adapter
+                // copies). Desktops with only a dGPU still pick it here.
+                power_preference: wgpu::PowerPreference::LowPower,
                 force_fallback_adapter: fallback,
                 compatible_surface: surface,
                 ..Default::default()
@@ -234,6 +238,7 @@ pub struct Renderer {
     picture_draws: Vec<PictureDraw>,
     bind_group: wgpu::BindGroup,
     globals: wgpu::Buffer,
+    last_viewport: (u32, u32),
     atlas: wgpu::Texture,
     color_atlas: wgpu::Texture,
     rects: Instances,
@@ -245,8 +250,8 @@ pub struct Renderer {
     frames: HashMap<u64, Frame>,
     /// Grid backgrounds and `under` rects, then `over` rects and overlays,
     /// uploaded as one buffer.
-    rect_scratch: Vec<Quad>,
-    glyph_scratch: Vec<GlyphInstance>,
+    rect_scratch: Vec<QuadInstance>,
+    glyph_scratch: Vec<TextGlyphInstance>,
     color_glyph_scratch: Vec<GlyphInstance>,
     padding: u32,
     /// Whole-window tint drawn last (the visual bell), if any.
@@ -422,21 +427,24 @@ impl Renderer {
             "rect_vs",
             "rect_fs",
             wgpu::BlendState::ALPHA_BLENDING,
-            size_of::<Quad>() as u64,
-            &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4],
+            size_of::<QuadInstance>() as u64,
+            &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4],
         );
-        let glyph_attributes = wgpu::vertex_attr_array![
-            0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2, 4 => Float32x4
+        let text_glyph_attributes = wgpu::vertex_attr_array![
+            0 => Sint16x2, 1 => Uint16x2, 2 => Uint16x2, 3 => Unorm8x4
         ];
         let glyph_pipeline = pipeline(
             "glyphs",
             &pipeline_layout,
-            "glyph_vs",
+            "text_glyph_vs",
             "glyph_fs",
             wgpu::BlendState::ALPHA_BLENDING,
-            size_of::<GlyphInstance>() as u64,
-            &glyph_attributes,
+            size_of::<TextGlyphInstance>() as u64,
+            &text_glyph_attributes,
         );
+        let glyph_attributes = wgpu::vertex_attr_array![
+            0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2, 4 => Unorm8x4
+        ];
         let color_glyph_pipeline = pipeline(
             "color glyphs",
             &pipeline_layout,
@@ -470,6 +478,7 @@ impl Renderer {
             picture_draws: Vec::new(),
             bind_group,
             globals,
+            last_viewport: (0, 0),
             atlas,
             color_atlas,
             rects: Instances::new(device, "rects"),
@@ -595,11 +604,15 @@ impl Renderer {
         }
         upload_atlas(&self.queue, &self.atlas, self.fonts.atlas_mut());
         upload_atlas(&self.queue, &self.color_atlas, self.fonts.color_atlas_mut());
-        self.queue.write_buffer(
-            &self.globals,
-            0,
-            bytemuck::cast_slice(&[width as f32, height as f32, 0.0, 0.0]),
-        );
+        if self.last_viewport != (width, height) {
+            self.last_viewport = (width, height);
+            let atlas_inv = 1.0 / self.fonts.atlas().size() as f32;
+            self.queue.write_buffer(
+                &self.globals,
+                0,
+                bytemuck::cast_slice(&[width as f32, height as f32, atlas_inv, 0.0]),
+            );
+        }
         self.collect_pictures(grids, width, height);
         self.rect_scratch.clear();
         self.glyph_scratch.clear();
@@ -609,14 +622,21 @@ impl Renderer {
                 .iter()
                 .filter_map(|g| Some((g, self.frames.get(&g.id)?)))
         };
+        let full_area = [0.0, 0.0, width as f32, height as f32];
         for (grid, frame) in frames() {
             let [x, y, w, h] = grid.area;
             let [r, g, b, a] = frame.clear;
-            self.rect_scratch.push(Quad {
-                pos: [x, y],
-                size: [w, h],
-                color: [r, g, b, a * self.opacity],
-            });
+            // Skip redundant full-screen fill when LoadOp::Clear already painted
+            // the exact same opaque background.
+            let covered_by_clear =
+                self.opacity >= 1.0 && frame.clear == clear && grid.area == full_area;
+            if !covered_by_clear {
+                self.rect_scratch.push(QuadInstance {
+                    pos: [x, y],
+                    size: [w, h],
+                    color: pack_rgba([r, g, b, a * self.opacity]),
+                });
+            }
             self.rect_scratch.extend_from_slice(frame.under());
             self.glyph_scratch.extend_from_slice(frame.glyphs());
             self.color_glyph_scratch
@@ -629,7 +649,7 @@ impl Renderer {
                     size: image.size,
                     uv_pos,
                     uv_size,
-                    color: [1.0; 4],
+                    color: [255; 4],
                 });
             }
         }
@@ -637,12 +657,13 @@ impl Renderer {
         for (_, frame) in frames() {
             self.rect_scratch.extend_from_slice(frame.over());
         }
-        self.rect_scratch.extend_from_slice(overlays);
+        self.rect_scratch
+            .extend(overlays.iter().copied().map(Quad::pack));
         if let Some(color) = self.flash {
-            self.rect_scratch.push(Quad {
+            self.rect_scratch.push(QuadInstance {
                 pos: [0.0, 0.0],
                 size: [width as f32, height as f32],
-                color,
+                color: pack_rgba(color),
             });
         }
         self.rects.upload(
@@ -689,20 +710,30 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
             let (under, total) = (count(under), count(self.rect_scratch.len()));
-            pass.set_pipeline(&self.rect_pipeline);
-            pass.set_vertex_buffer(0, self.rects.buffer.slice(..));
-            pass.draw(0..4, 0..under);
+            if under > 0 {
+                pass.set_pipeline(&self.rect_pipeline);
+                pass.set_vertex_buffer(0, self.rects.buffer.slice(..));
+                pass.draw(0..4, 0..under);
+            }
             self.draw_pictures(&mut pass, false, width, height);
-            pass.set_pipeline(&self.glyph_pipeline);
-            pass.set_vertex_buffer(0, self.glyphs.buffer.slice(..));
-            pass.draw(0..4, 0..count(self.glyph_scratch.len()));
-            pass.set_pipeline(&self.color_glyph_pipeline);
-            pass.set_vertex_buffer(0, self.color_glyphs.buffer.slice(..));
-            pass.draw(0..4, 0..count(self.color_glyph_scratch.len()));
+            let glyphs = count(self.glyph_scratch.len());
+            if glyphs > 0 {
+                pass.set_pipeline(&self.glyph_pipeline);
+                pass.set_vertex_buffer(0, self.glyphs.buffer.slice(..));
+                pass.draw(0..4, 0..glyphs);
+            }
+            let color_glyphs = count(self.color_glyph_scratch.len());
+            if color_glyphs > 0 {
+                pass.set_pipeline(&self.color_glyph_pipeline);
+                pass.set_vertex_buffer(0, self.color_glyphs.buffer.slice(..));
+                pass.draw(0..4, 0..color_glyphs);
+            }
             self.draw_pictures(&mut pass, true, width, height);
-            pass.set_pipeline(&self.rect_pipeline);
-            pass.set_vertex_buffer(0, self.rects.buffer.slice(..));
-            pass.draw(0..4, under..total);
+            if total > under {
+                pass.set_pipeline(&self.rect_pipeline);
+                pass.set_vertex_buffer(0, self.rects.buffer.slice(..));
+                pass.draw(0..4, under..total);
+            }
         }
         self.queue.submit([encoder.finish()]);
     }
@@ -734,7 +765,7 @@ impl Renderer {
                     size: [placement.width as f32, placement.height as f32],
                     uv_pos: [sx / w, sy / h],
                     uv_size: [sw / w, sh / h],
-                    color: [1.0; 4],
+                    color: [255; 4],
                 });
                 self.picture_draws.push(PictureDraw {
                     key: picture.key,

@@ -2,6 +2,12 @@
 
 What changed in each release of jet and jetmux, newest first. Link to a version by its heading, dots dropped: `CHANGELOG.md#011` is [0.1.1](#011). A release's GitHub notes start with its section here.
 
+## 0.1.10
+
+- Faster terminal rendering and redraws (~1.7–2.5× faster full-screen frames): compact GPU glyph and quad instances, merged contiguous background, underline and strikethrough runs, a direct ASCII shaping and lookup path, fewer per-cell VT snapshot queries, and skipped empty draws and redundant full-screen background fills.
+- Prefers the low-power GPU by default, so hybrid laptops stay on the integrated GPU instead of waking a discrete GPU on launch.
+- Windows: cached DirectWrite fallback font lookups and coalesced pane wake messages during heavy output.
+
 ## 0.1.9
 
 - `[quake] movable = false` keeps the quake window where `[quake]` puts it: its tab bar no longer drags it. `resizable = false` does the same for its size, on Windows and Linux: its edges no longer size it. Each `[quake.NAME]` can set its own.

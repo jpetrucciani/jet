@@ -3,7 +3,8 @@
 
 struct Globals {
     viewport: vec2<f32>,
-    _pad: vec2<f32>,
+    atlas_inv: f32,
+    _pad: f32,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -47,6 +48,23 @@ fn rect_vs(
 @fragment
 fn rect_fs(in: VertexOut) -> @location(0) vec4<f32> {
     return in.color;
+}
+
+@vertex
+fn text_glyph_vs(
+    @builtin(vertex_index) index: u32,
+    @location(0) pos: vec2<i32>,
+    @location(1) size: vec2<u32>,
+    @location(2) atlas_pos: vec2<u32>,
+    @location(3) color: vec4<f32>,
+) -> VertexOut {
+    let c = corner(index);
+    let sz = vec2<f32>(size);
+    var out: VertexOut;
+    out.position = to_clip(vec2<f32>(pos) + c * sz);
+    out.color = color;
+    out.uv = (vec2<f32>(atlas_pos) + c * sz) * globals.atlas_inv;
+    return out;
 }
 
 @vertex

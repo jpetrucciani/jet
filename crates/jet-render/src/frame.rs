@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use jet_core::{CellFlags, Colors, CursorShape, Line, Rgb, Snapshot, Underline, Width};
-use jet_font::{CellMetrics, Decoration, Face, FontId, Fonts, ShapedGlyph};
+use jet_font::{AsciiGlyph, CellMetrics, Decoration, Face, FontId, Fonts, ShapedGlyph};
 
 /// A filled rectangle, in pixels from the target's top-left.
 #[repr(C)]
@@ -19,6 +19,37 @@ pub struct Quad {
     pub color: [f32; 4],
 }
 
+impl Quad {
+    pub(crate) fn pack(self) -> QuadInstance {
+        QuadInstance {
+            pos: self.pos,
+            size: self.size,
+            color: pack_rgba(self.color),
+        }
+    }
+}
+
+/// Compact GPU quad instance: 20 bytes instead of 32.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct QuadInstance {
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+    pub color: [u8; 4],
+}
+
+/// Compact GPU monochrome glyph instance: 16 bytes instead of 48.
+/// Pixel position is integer-rounded and glyph size equals atlas pixel size.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub(crate) struct TextGlyphInstance {
+    pub pos: [i16; 2],
+    pub size: [u16; 2],
+    pub atlas_pos: [u16; 2],
+    pub color: [u8; 4],
+}
+
+/// GPU color-glyph / picture instance with arbitrary UV coordinates: 36 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub(crate) struct GlyphInstance {
@@ -26,17 +57,17 @@ pub(crate) struct GlyphInstance {
     pub size: [f32; 2],
     pub uv_pos: [f32; 2],
     pub uv_size: [f32; 2],
-    pub color: [f32; 4],
+    pub color: [u8; 4],
 }
 
 /// Instances in draw order: `under` rects, glyphs, color glyphs, `over`
 /// rects.
 #[derive(Default)]
 struct Instances {
-    under: Vec<Quad>,
-    glyphs: Vec<GlyphInstance>,
+    under: Vec<QuadInstance>,
+    glyphs: Vec<TextGlyphInstance>,
     color_glyphs: Vec<GlyphInstance>,
-    over: Vec<Quad>,
+    over: Vec<QuadInstance>,
 }
 
 impl Instances {
@@ -100,9 +131,9 @@ pub struct Frame {
 /// Final colors of one cell after inverse, selection and a block cursor.
 #[derive(Clone, Copy)]
 struct CellColors {
-    fg: [f32; 4],
+    fg: [u8; 4],
     /// `None` leaves the default background showing.
-    bg: Option<[f32; 4]>,
+    bg: Option<[u8; 4]>,
 }
 
 /// The cell's text if it is exactly one character.
@@ -116,13 +147,16 @@ fn single_char(text: &str) -> Option<char> {
 const SELECTION: [f32; 3] = [0.30, 0.45, 0.95];
 const SELECTION_ALPHA: f32 = 0.38;
 
-fn mix(base: [f32; 4], tint: [f32; 3], t: f32) -> [f32; 4] {
-    let [r, g, b, a] = base;
+fn mix_u8(base: [u8; 4], tint: [f32; 3], t: f32) -> [u8; 4] {
+    let blend = |c: u8, target: f32| {
+        let base = f32::from(c) / 255.0;
+        ((base + (target - base) * t).clamp(0.0, 1.0) * 255.0).round() as u8
+    };
     [
-        r + (tint[0] - r) * t,
-        g + (tint[1] - g) * t,
-        b + (tint[2] - b) * t,
-        a,
+        blend(base[0], tint[0]),
+        blend(base[1], tint[1]),
+        blend(base[2], tint[2]),
+        base[3],
     ]
 }
 
@@ -133,6 +167,65 @@ fn rgba(c: Rgb, alpha: f32) -> [f32; 4] {
         f32::from(c.b) / 255.0,
         alpha,
     ]
+}
+
+pub(crate) fn pack_rgba(c: [f32; 4]) -> [u8; 4] {
+    c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+fn pack_rgb(c: Rgb, alpha: u8) -> [u8; 4] {
+    [c.r, c.g, c.b, alpha]
+}
+
+fn pack_i16(v: f32) -> i16 {
+    v.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
+
+fn pack_u16(v: u32) -> u16 {
+    u16::try_from(v).unwrap_or(u16::MAX)
+}
+
+/// Horizontal run of contiguous same-color quads on a fixed Y band.
+struct QuadRun {
+    start: f32,
+    width: f32,
+    color: [u8; 4],
+}
+
+impl QuadRun {
+    fn push(
+        run: &mut Option<Self>,
+        left: f32,
+        width: f32,
+        y: f32,
+        height: f32,
+        color: [u8; 4],
+        out: &mut Vec<QuadInstance>,
+    ) {
+        if let Some(active) = run
+            && active.color == color
+            && (active.start + active.width - left).abs() < 0.01
+        {
+            active.width += width;
+            return;
+        }
+        Self::flush(run, y, height, out);
+        *run = Some(Self {
+            start: left,
+            width,
+            color,
+        });
+    }
+
+    fn flush(run: &mut Option<Self>, y: f32, height: f32, out: &mut Vec<QuadInstance>) {
+        if let Some(active) = run.take() {
+            out.push(QuadInstance {
+                pos: [active.start, y],
+                size: [active.width, height],
+                color: active.color,
+            });
+        }
+    }
 }
 
 /// What the helpers building one row share.
@@ -153,11 +246,11 @@ impl Frame {
         out.under.len() + out.glyphs.len() + out.color_glyphs.len() + out.over.len()
     }
 
-    pub(crate) fn under(&self) -> &[Quad] {
+    pub(crate) fn under(&self) -> &[QuadInstance] {
         &self.out.under
     }
 
-    pub(crate) fn glyphs(&self) -> &[GlyphInstance] {
+    pub(crate) fn glyphs(&self) -> &[TextGlyphInstance] {
         &self.out.glyphs
     }
 
@@ -165,7 +258,7 @@ impl Frame {
         &self.out.color_glyphs
     }
 
-    pub(crate) fn over(&self) -> &[Quad] {
+    pub(crate) fn over(&self) -> &[QuadInstance] {
         &self.out.over
     }
 
@@ -228,6 +321,7 @@ impl Frame {
     fn build_row(&mut self, ctx: &RowCtx<'_>, fonts: &mut Fonts, out: &mut Instances) {
         let (snap, line, m) = (ctx.snap, ctx.line, ctx.m);
         let cw = m.width as f32;
+        let ch = m.height as f32;
         let mut colors = std::mem::take(&mut self.colors);
         colors.clear();
         colors.extend(line.cells.iter().enumerate().map(|(x, cell)| {
@@ -244,85 +338,135 @@ impl Frame {
                 bg = Some(cursor);
             }
             let alpha = if cell.flags.contains(CellFlags::FAINT) {
-                0.5
+                128
             } else {
-                1.0
+                255
             };
-            let mut bg = bg.map(|c| rgba(c, 1.0));
+            let mut bg = bg.map(|c| pack_rgb(c, 255));
             if cell.flags.contains(CellFlags::SELECTED) {
-                let under = bg.unwrap_or_else(|| rgba(snap.colors.background, 1.0));
+                let under = bg.unwrap_or_else(|| pack_rgb(snap.colors.background, 255));
                 bg = Some(match ctx.selection.background {
-                    Some(c) => rgba(c, 1.0),
-                    None => mix(under, SELECTION, SELECTION_ALPHA),
+                    Some(c) => pack_rgb(c, 255),
+                    None => mix_u8(under, SELECTION, SELECTION_ALPHA),
                 });
                 fg = ctx.selection.foreground.unwrap_or(fg);
             }
             CellColors {
-                fg: rgba(fg, alpha),
+                fg: pack_rgb(fg, alpha),
                 bg,
             }
         }));
 
+        let thick = m.underline_thickness as f32;
+        let underline_y = ctx.top + m.underline_y as f32;
+        let double_y = ctx.top + (m.underline_y + 2 * m.underline_thickness) as f32;
+        let strike_y = ctx.top + m.strikeout_y as f32;
+        let mut bg_run: Option<QuadRun> = None;
+        let mut underline_run: Option<QuadRun> = None;
+        let mut double_run: Option<QuadRun> = None;
+        let mut strike_run: Option<QuadRun> = None;
+
         for (x, (cell, color)) in line.cells.iter().zip(&colors).enumerate() {
-            let left = ctx.left + x as f32 * cw;
-            let span = if cell.width == Width::Wide { 2.0 } else { 1.0 };
-            if let Some(bg) = color.bg
-                && cell.width != Width::Spacer
-            {
-                out.under.push(Quad {
-                    pos: [left, ctx.top],
-                    size: [cw * span, m.height as f32],
-                    color: bg,
-                });
-            }
             // A wide cell's spacer is covered by the cell itself.
             if cell.width == Width::Spacer {
                 continue;
             }
-            let thick = m.underline_thickness as f32;
-            let line_at = |y_off: u32, color: [f32; 4], rects: &mut Vec<Quad>| {
-                rects.push(Quad {
-                    pos: [left, ctx.top + y_off as f32],
-                    size: [cw * span, thick],
-                    color,
-                });
-            };
+            let left = ctx.left + x as f32 * cw;
+            let span = if cell.width == Width::Wide { 2.0 } else { 1.0 };
+            let width = cw * span;
+            if let Some(bg) = color.bg {
+                QuadRun::push(&mut bg_run, left, width, ctx.top, ch, bg, &mut out.under);
+            } else {
+                QuadRun::flush(&mut bg_run, ctx.top, ch, &mut out.under);
+            }
             let underline = cell
                 .underline_color
-                .map_or(color.fg, |c| rgba(c, color.fg[3]));
+                .map_or(color.fg, |c| pack_rgb(c, color.fg[3]));
             let decoration = match cell.underline {
-                Underline::None => None,
+                Underline::None => {
+                    QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
+                    QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
+                    None
+                }
                 Underline::Single => {
-                    line_at(m.underline_y, underline, &mut out.over);
+                    QuadRun::push(
+                        &mut underline_run,
+                        left,
+                        width,
+                        underline_y,
+                        thick,
+                        underline,
+                        &mut out.over,
+                    );
+                    QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
                     None
                 }
                 Underline::Double => {
-                    line_at(m.underline_y, underline, &mut out.over);
-                    let below = m.underline_y + 2 * m.underline_thickness;
-                    line_at(below, underline, &mut out.over);
+                    QuadRun::push(
+                        &mut underline_run,
+                        left,
+                        width,
+                        underline_y,
+                        thick,
+                        underline,
+                        &mut out.over,
+                    );
+                    QuadRun::push(
+                        &mut double_run,
+                        left,
+                        width,
+                        double_y,
+                        thick,
+                        underline,
+                        &mut out.over,
+                    );
                     None
                 }
-                Underline::Curly => Some(Decoration::Curly),
-                Underline::Dotted => Some(Decoration::Dotted),
-                Underline::Dashed => Some(Decoration::Dashed),
+                Underline::Curly => {
+                    QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
+                    QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
+                    Some(Decoration::Curly)
+                }
+                Underline::Dotted => {
+                    QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
+                    QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
+                    Some(Decoration::Dotted)
+                }
+                Underline::Dashed => {
+                    QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
+                    QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
+                    Some(Decoration::Dashed)
+                }
             };
             // Cell-sized sprites that tile; one per cell a wide one covers.
             if let Some(slot) = decoration.and_then(|d| fonts.decoration(d)) {
-                let atlas = fonts.atlas().size() as f32;
                 for i in 0..span as u32 {
-                    out.glyphs.push(GlyphInstance {
-                        pos: [left + (i * m.width) as f32, ctx.top],
-                        size: [slot.width as f32, slot.height as f32],
-                        uv_pos: [slot.atlas_x as f32 / atlas, slot.atlas_y as f32 / atlas],
-                        uv_size: [slot.width as f32 / atlas, slot.height as f32 / atlas],
+                    out.glyphs.push(TextGlyphInstance {
+                        pos: [pack_i16(left + (i * m.width) as f32), pack_i16(ctx.top)],
+                        size: [pack_u16(slot.width), pack_u16(slot.height)],
+                        atlas_pos: [pack_u16(slot.atlas_x), pack_u16(slot.atlas_y)],
                         color: underline,
                     });
                 }
             }
             if cell.flags.contains(CellFlags::STRIKETHROUGH) {
-                line_at(m.strikeout_y, color.fg, &mut out.over);
+                QuadRun::push(
+                    &mut strike_run,
+                    left,
+                    width,
+                    strike_y,
+                    thick,
+                    color.fg,
+                    &mut out.over,
+                );
+            } else {
+                QuadRun::flush(&mut strike_run, strike_y, thick, &mut out.over);
             }
         }
+        QuadRun::flush(&mut bg_run, ctx.top, ch, &mut out.under);
+        QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
+        QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
+        QuadRun::flush(&mut strike_run, strike_y, thick, &mut out.over);
 
         // Shape runs of same-font cells and pin each cluster to its column.
         // Never-written cells draw nothing, so they end a run instead of
@@ -335,21 +479,31 @@ impl Frame {
                 continue;
             }
             let text = line.cell_text(x);
-            if let Some(slot) = single_char(text)
-                .filter(|&c| jet_font::is_sprite(c))
-                .and_then(|c| fonts.sprite(c))
+            if text.is_empty() {
+                if run_font.is_some() {
+                    self.flush_run(run_font, ctx, &colors, fonts, out);
+                    run_font = None;
+                }
+                continue;
+            }
+            // All box/block/braille/Powerline sprites are multi-byte UTF-8.
+            if text.len() > 1
+                && let Some(slot) = single_char(text)
+                    .filter(|&c| jet_font::is_sprite(c))
+                    .and_then(|c| fonts.sprite(c))
             {
                 self.flush_run(run_font, ctx, &colors, fonts, out);
                 run_font = None;
                 if let Some(color) = colors.get(x)
                     && !cell.flags.contains(CellFlags::INVISIBLE)
                 {
-                    let atlas = fonts.atlas().size() as f32;
-                    out.glyphs.push(GlyphInstance {
-                        pos: [ctx.left + (x as u32 * m.width) as f32, ctx.top],
-                        size: [slot.width as f32, slot.height as f32],
-                        uv_pos: [slot.atlas_x as f32 / atlas, slot.atlas_y as f32 / atlas],
-                        uv_size: [slot.width as f32 / atlas, slot.height as f32 / atlas],
+                    out.glyphs.push(TextGlyphInstance {
+                        pos: [
+                            pack_i16(ctx.left + (x as u32 * m.width) as f32),
+                            pack_i16(ctx.top),
+                        ],
+                        size: [pack_u16(slot.width), pack_u16(slot.height)],
+                        atlas_pos: [pack_u16(slot.atlas_x), pack_u16(slot.atlas_y)],
                         color: color.fg,
                     });
                 }
@@ -388,17 +542,141 @@ impl Frame {
     ) {
         let Some(font) = font else { return };
         let m = ctx.m;
+        let color_atlas = fonts.color_atlas().size() as f32;
+        // 1:1 pure-ASCII run in a primary monospace face: bypass `shaped` and
+        // glyph HashMap lookups for plain words, and index `run_cols` directly
+        // without searching.
+        if font.is_primary() && self.run_text.len() == self.run_cols.len() {
+            let run_text = std::mem::take(&mut self.run_text);
+            let bytes = run_text.as_bytes();
+            let base_y = ctx.top + m.baseline as f32;
+            let glyphs_before = out.glyphs.len();
+            let color_before = out.color_glyphs.len();
+            let mut i = 0;
+            let mut fast_ok = true;
+            while i < bytes.len() {
+                if bytes[i] == b' ' {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                let mut has_trigger = false;
+                while i < bytes.len() && bytes[i] != b' ' {
+                    if jet_font::is_ligature_ascii(bytes[i]) {
+                        has_trigger = true;
+                    }
+                    i += 1;
+                }
+                if !has_trigger {
+                    for (offset, &b) in bytes[start..i].iter().enumerate() {
+                        let col = usize::from(self.run_cols[start + offset].1);
+                        let Some(cell) = ctx.line.cells.get(col) else {
+                            continue;
+                        };
+                        let (Some(color), false) =
+                            (colors.get(col), cell.flags.contains(CellFlags::INVISIBLE))
+                        else {
+                            continue;
+                        };
+                        let slot = match fonts.ascii_glyph(font, b) {
+                            AsciiGlyph::Drawn(slot) => slot,
+                            AsciiGlyph::Blank => continue,
+                            AsciiGlyph::Fallback => {
+                                fast_ok = false;
+                                break;
+                            }
+                        };
+                        let x = ctx.left + (col as u32 * m.width) as f32 + slot.left as f32;
+                        let y = base_y - slot.top as f32;
+                        if slot.color {
+                            out.color_glyphs.push(GlyphInstance {
+                                pos: [x.round(), y.round()],
+                                size: [slot.width as f32, slot.height as f32],
+                                uv_pos: [
+                                    slot.atlas_x as f32 / color_atlas,
+                                    slot.atlas_y as f32 / color_atlas,
+                                ],
+                                uv_size: [
+                                    slot.width as f32 / color_atlas,
+                                    slot.height as f32 / color_atlas,
+                                ],
+                                color: [255, 255, 255, color.fg[3]],
+                            });
+                        } else {
+                            out.glyphs.push(TextGlyphInstance {
+                                pos: [pack_i16(x), pack_i16(y)],
+                                size: [pack_u16(slot.width), pack_u16(slot.height)],
+                                atlas_pos: [pack_u16(slot.atlas_x), pack_u16(slot.atlas_y)],
+                                color: color.fg,
+                            });
+                        }
+                    }
+                    if !fast_ok {
+                        break;
+                    }
+                } else if let Some(word) = run_text.get(start..i) {
+                    fonts.shape(font, word, &mut self.shaped);
+                    for g in &self.shaped {
+                        let Some(&(_, col)) = self.run_cols.get(start + g.cluster as usize) else {
+                            continue;
+                        };
+                        let col = usize::from(col);
+                        let Some(cell) = ctx.line.cells.get(col) else {
+                            continue;
+                        };
+                        let (Some(color), false) =
+                            (colors.get(col), cell.flags.contains(CellFlags::INVISIBLE))
+                        else {
+                            continue;
+                        };
+                        let Some(slot) = fonts.glyph(font, g.glyph_id, 1) else {
+                            continue;
+                        };
+                        let x = ctx.left + (col as u32 * m.width) as f32 + g.x + slot.left as f32;
+                        let y = base_y - g.y - slot.top as f32;
+                        if slot.color {
+                            out.color_glyphs.push(GlyphInstance {
+                                pos: [x.round(), y.round()],
+                                size: [slot.width as f32, slot.height as f32],
+                                uv_pos: [
+                                    slot.atlas_x as f32 / color_atlas,
+                                    slot.atlas_y as f32 / color_atlas,
+                                ],
+                                uv_size: [
+                                    slot.width as f32 / color_atlas,
+                                    slot.height as f32 / color_atlas,
+                                ],
+                                color: [255, 255, 255, color.fg[3]],
+                            });
+                        } else {
+                            out.glyphs.push(TextGlyphInstance {
+                                pos: [pack_i16(x), pack_i16(y)],
+                                size: [pack_u16(slot.width), pack_u16(slot.height)],
+                                atlas_pos: [pack_u16(slot.atlas_x), pack_u16(slot.atlas_y)],
+                                color: color.fg,
+                            });
+                        }
+                    }
+                }
+            }
+            self.run_text = run_text;
+            if fast_ok {
+                self.run_text.clear();
+                self.run_cols.clear();
+                return;
+            }
+            out.glyphs.truncate(glyphs_before);
+            out.color_glyphs.truncate(color_before);
+        }
         fonts.shape(font, &self.run_text, &mut self.shaped);
-        let (atlas, color_atlas) = (
-            fonts.atlas().size() as f32,
-            fonts.color_atlas().size() as f32,
-        );
+        let mut run_idx = 0usize;
         for g in &self.shaped {
-            // The cluster's column: the last run cell starting at or before it.
-            let idx = self
-                .run_cols
-                .partition_point(|&(start, _)| start <= g.cluster);
-            let Some(&(_, col)) = idx.checked_sub(1).and_then(|i| self.run_cols.get(i)) else {
+            // Clusters advance monotonically left-to-right; walk `run_cols`
+            // linearly instead of binary-searching per glyph.
+            while run_idx + 1 < self.run_cols.len() && self.run_cols[run_idx + 1].0 <= g.cluster {
+                run_idx += 1;
+            }
+            let Some(&(_, col)) = self.run_cols.get(run_idx) else {
                 continue;
             };
             let col = usize::from(col);
@@ -416,19 +694,28 @@ impl Frame {
             let x = ctx.left + (col as u32 * m.width) as f32 + g.x + slot.left as f32;
             let y = ctx.top + m.baseline as f32 - g.y - slot.top as f32;
             // Color glyphs keep their own colors; only faint's alpha applies.
-            let (list, size, tint) = if slot.color {
-                let tint = [1.0, 1.0, 1.0, color.fg[3]];
-                (&mut out.color_glyphs, color_atlas, tint)
+            if slot.color {
+                out.color_glyphs.push(GlyphInstance {
+                    pos: [x.round(), y.round()],
+                    size: [slot.width as f32, slot.height as f32],
+                    uv_pos: [
+                        slot.atlas_x as f32 / color_atlas,
+                        slot.atlas_y as f32 / color_atlas,
+                    ],
+                    uv_size: [
+                        slot.width as f32 / color_atlas,
+                        slot.height as f32 / color_atlas,
+                    ],
+                    color: [255, 255, 255, color.fg[3]],
+                });
             } else {
-                (&mut out.glyphs, atlas, color.fg)
-            };
-            list.push(GlyphInstance {
-                pos: [x.round(), y.round()],
-                size: [slot.width as f32, slot.height as f32],
-                uv_pos: [slot.atlas_x as f32 / size, slot.atlas_y as f32 / size],
-                uv_size: [slot.width as f32 / size, slot.height as f32 / size],
-                color: tint,
-            });
+                out.glyphs.push(TextGlyphInstance {
+                    pos: [pack_i16(x), pack_i16(y)],
+                    size: [pack_u16(slot.width), pack_u16(slot.height)],
+                    atlas_pos: [pack_u16(slot.atlas_x), pack_u16(slot.atlas_y)],
+                    color: color.fg,
+                });
+            }
         }
         self.run_text.clear();
         self.run_cols.clear();
@@ -448,9 +735,9 @@ impl Frame {
             m.height as f32,
         );
         let t = m.underline_thickness.max(1) as f32;
-        let color = rgba(snap.colors.cursor.unwrap_or(snap.colors.foreground), 1.0);
+        let color = pack_rgb(snap.colors.cursor.unwrap_or(snap.colors.foreground), 255);
         let mut rect = |x: f32, y: f32, w: f32, h: f32| {
-            self.out.over.push(Quad {
+            self.out.over.push(QuadInstance {
                 pos: [x, y],
                 size: [w, h],
                 color,

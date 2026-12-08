@@ -1306,59 +1306,84 @@ impl VtCore {
                 let selected = row.selection()?;
                 let mut cell_iter = cells.update(row)?;
                 let mut x = 0u16;
+                // Reuse the last single-codepoint cell when consecutive raw
+                // cells are identical (trailing blanks, repeated box chars,
+                // solid bars), skipping every per-cell FFI query.
+                let mut prev_raw: Option<(libghostty_vt::screen::Cell, Cell, Option<char>)> = None;
+                // Cache the last resolved style_id on this row so styled runs
+                // call `cell.style()` once per run instead of once per cell.
+                let mut prev_style: Option<(libghostty_vt::style::Id, Cell)> = None;
+                let resolve = |color| match color {
+                    StyleColor::None => None,
+                    StyleColor::Palette(i) => {
+                        palette.palette.get(usize::from(i.0)).map(|&c| c.into())
+                    }
+                    StyleColor::Rgb(c) => Some(c.into()),
+                };
                 while let Some(cell) = cell_iter.next() {
                     let raw = cell.raw_cell()?;
+                    let is_selected = selected.is_some_and(|s| (s.start_x..=s.end_x).contains(&x));
+                    if !row_links
+                        && let Some((last_raw, mut out, ch)) = prev_raw
+                        && raw == last_raw
+                    {
+                        out.flags.set(CellFlags::SELECTED, is_selected);
+                        x = x.saturating_add(1);
+                        line.push(out, ch);
+                        continue;
+                    }
                     let tag = raw.content_tag()?;
                     let styled = row_styled && raw.has_styling()?;
-                    let mut out = Cell {
-                        width: match raw.wide()? {
-                            CellWide::Wide => Width::Wide,
-                            CellWide::SpacerTail | CellWide::SpacerHead => Width::Spacer,
-                            CellWide::Narrow => Width::Narrow,
-                        },
-                        ..Cell::default()
-                    };
-                    if styled
-                        || matches!(
-                            tag,
-                            CellContentTag::BgColorPalette | CellContentTag::BgColorRgb
-                        )
-                    {
-                        out.bg = cell.bg_color()?.map(Into::into);
-                    }
-                    if styled {
-                        let style = cell.style()?;
-                        let resolve = |color| match color {
-                            StyleColor::None => None,
-                            StyleColor::Palette(i) => {
-                                palette.palette.get(usize::from(i.0)).map(|&c| c.into())
+                    let mut out = if styled {
+                        let sid = raw.style_id()?;
+                        match prev_style {
+                            Some((last_id, cached)) if last_id == sid => cached,
+                            _ => {
+                                let style = cell.style()?;
+                                let mut s = Cell {
+                                    fg: resolve(style.fg_color),
+                                    bg: resolve(style.bg_color),
+                                    underline_color: resolve(style.underline_color),
+                                    underline: match style.underline {
+                                        VtUnderline::None => Underline::None,
+                                        VtUnderline::Double => Underline::Double,
+                                        VtUnderline::Curly => Underline::Curly,
+                                        VtUnderline::Dotted => Underline::Dotted,
+                                        VtUnderline::Dashed => Underline::Dashed,
+                                        _ => Underline::Single,
+                                    },
+                                    ..Cell::default()
+                                };
+                                s.flags.set(CellFlags::BOLD, style.bold);
+                                s.flags.set(CellFlags::ITALIC, style.italic);
+                                s.flags.set(CellFlags::FAINT, style.faint);
+                                s.flags.set(CellFlags::BLINK, style.blink);
+                                s.flags.set(CellFlags::INVERSE, style.inverse);
+                                s.flags.set(CellFlags::INVISIBLE, style.invisible);
+                                s.flags.set(CellFlags::STRIKETHROUGH, style.strikethrough);
+                                s.flags.set(CellFlags::OVERLINE, style.overline);
+                                prev_style = Some((sid, s));
+                                s
                             }
-                            StyleColor::Rgb(c) => Some(c.into()),
-                        };
-                        out.fg = resolve(style.fg_color);
-                        out.underline_color = resolve(style.underline_color);
-                        let flags = &mut out.flags;
-                        flags.set(CellFlags::BOLD, style.bold);
-                        flags.set(CellFlags::ITALIC, style.italic);
-                        flags.set(CellFlags::FAINT, style.faint);
-                        flags.set(CellFlags::BLINK, style.blink);
-                        flags.set(CellFlags::INVERSE, style.inverse);
-                        flags.set(CellFlags::INVISIBLE, style.invisible);
-                        flags.set(CellFlags::STRIKETHROUGH, style.strikethrough);
-                        flags.set(CellFlags::OVERLINE, style.overline);
-                        out.underline = match style.underline {
-                            VtUnderline::None => Underline::None,
-                            VtUnderline::Double => Underline::Double,
-                            VtUnderline::Curly => Underline::Curly,
-                            VtUnderline::Dotted => Underline::Dotted,
-                            VtUnderline::Dashed => Underline::Dashed,
-                            _ => Underline::Single,
-                        };
+                        }
+                    } else {
+                        Cell::default()
+                    };
+                    out.width = match raw.wide()? {
+                        CellWide::Wide => Width::Wide,
+                        CellWide::SpacerTail | CellWide::SpacerHead => Width::Spacer,
+                        CellWide::Narrow => Width::Narrow,
+                    };
+                    match tag {
+                        CellContentTag::BgColorPalette => {
+                            let i = raw.bg_color_palette()?.0;
+                            out.bg = palette.palette.get(usize::from(i)).map(|&c| c.into());
+                        }
+                        CellContentTag::BgColorRgb => {
+                            out.bg = Some(raw.bg_color_rgb()?.into());
+                        }
+                        CellContentTag::Codepoint | CellContentTag::CodepointGrapheme => {}
                     }
-                    out.flags.set(
-                        CellFlags::SELECTED,
-                        selected.is_some_and(|s| (s.start_x..=s.end_x).contains(&x)),
-                    );
                     if row_links && raw.has_hyperlink()? {
                         let at = Point::Viewport(PointCoordinate {
                             x,
@@ -1372,14 +1397,24 @@ impl VtCore {
                     match tag {
                         CellContentTag::Codepoint => {
                             let c = char::from_u32(raw.codepoint()?).filter(|&c| c != '\0');
+                            if !row_links {
+                                prev_raw = Some((raw, out, c));
+                            }
+                            out.flags.set(CellFlags::SELECTED, is_selected);
                             line.push(out, c);
                         }
                         CellContentTag::CodepointGrapheme => {
+                            prev_raw = None;
+                            out.flags.set(CellFlags::SELECTED, is_selected);
                             graphemes.resize(cell.graphemes_len()?, '\0');
                             cell.graphemes_buf(graphemes)?;
                             line.push(out, graphemes.iter().copied());
                         }
                         CellContentTag::BgColorPalette | CellContentTag::BgColorRgb => {
+                            if !row_links {
+                                prev_raw = Some((raw, out, None));
+                            }
+                            out.flags.set(CellFlags::SELECTED, is_selected);
                             line.push(out, None);
                         }
                     }

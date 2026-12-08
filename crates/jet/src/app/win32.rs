@@ -174,6 +174,9 @@ pub struct Win32 {
     icon: HICON,
     /// A notification's tray icon is up, until its balloon goes away.
     notifying: bool,
+    /// Coalesces `WM_APP_WAKE` posts so busy pane threads don't flood the
+    /// Win32 message queue while the UI thread is rendering or resizing.
+    wake_pending: Arc<AtomicBool>,
 }
 
 impl Win32 {
@@ -221,9 +224,19 @@ impl Host for Win32 {
         };
         // HWND isn't Send; posting to it from another thread is fine.
         let target = self.hwnd.0 as isize;
+        let pending = matches!(wake, Wake::Panes).then(|| Arc::clone(&self.wake_pending));
         Arc::new(move || {
+            if let Some(pending) = &pending
+                && pending.swap(true, Ordering::AcqRel)
+            {
+                return;
+            }
             let hwnd = HWND(target as *mut c_void);
-            let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
+            if unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) }.is_err()
+                && let Some(pending) = &pending
+            {
+                pending.store(false, Ordering::Release);
+            }
         })
     }
 
@@ -567,6 +580,7 @@ fn run_window(
         high_surrogate: None,
         icon: class.hIcon,
         notifying: false,
+        wake_pending: Arc::new(AtomicBool::new(false)),
     };
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let focused = unsafe { GetForegroundWindow() } == hwnd;
@@ -711,7 +725,10 @@ impl App<Win32> {
 
     fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> After {
         match msg {
-            WM_APP_WAKE => self.pump(),
+            WM_APP_WAKE => {
+                self.host.wake_pending.store(false, Ordering::Release);
+                self.pump();
+            }
             WM_APP_VBLANK => self.vblank(),
 
             WM_SIZE => {

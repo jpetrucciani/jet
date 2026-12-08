@@ -77,6 +77,13 @@ impl Face {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FontId(usize);
 
+impl FontId {
+    /// Whether this is one of the four primary grid faces (not a fallback).
+    pub fn is_primary(self) -> bool {
+        self.0 < PRIMARY_FACES
+    }
+}
+
 impl From<Face> for FontId {
     fn from(face: Face) -> Self {
         Self(face as usize)
@@ -180,28 +187,104 @@ impl Hasher for IntHasher {
     }
 }
 
+/// Fast non-cryptographic hasher for short text runs in the per-font shape
+/// cache (bounded to [`SHAPE_CACHE_RUNS`], cleared on overflow).
+type RunMap<K, V> = HashMap<K, V, BuildHasherDefault<RunHasher>>;
+
+#[derive(Default)]
+struct RunHasher(u64);
+
+impl Hasher for RunHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        let mut h = self.0;
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(K);
+        }
+        for &b in tail {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+}
+
+/// ASCII bytes that can participate in programming-font ligatures or
+/// contextual alternates (`calt`/`liga`): punctuation/operators plus `x`/`X`
+/// (hex literals like `0xFF` in JetBrains Mono).
+pub fn is_ligature_ascii(b: u8) -> bool {
+    !matches!(b, b' ' | b',' | b'0'..=b'9' | b'A'..=b'W' | b'Y'..=b'Z' | b'a'..=b'w' | b'y'..=b'z')
+}
+
 struct FontData {
     file: FontFile,
     shaper: harfrust::Font,
     /// Pixels per font unit at the current size.
     scale: f32,
+    /// Precomputed glyph IDs for printable ASCII (`0x20..=0x7E`), 0 if absent
+    /// or shifted by shaping. Used by the no-ligature fast path.
+    ascii: [u16; 128],
+    /// Direct L1-cached atlas slots for printable ASCII bytes (`0x20..=0x7E`),
+    /// avoiding a hash lookup per character in the hot render loop.
+    ascii_slots: [Option<GlyphSlot>; 128],
+    ascii_cached: [bool; 128],
     /// Shaped runs by text.
-    shaped: HashMap<String, Vec<ShapedGlyph>>,
+    shaped: RunMap<String, Vec<ShapedGlyph>>,
     /// Compiled shaping plans, one per script and language seen: building
     /// one costs more than most shaping does.
     plans: Vec<ShapePlan>,
 }
 
 impl FontData {
-    fn new(file: FontFile, size_px: f32) -> Option<Self> {
+    fn new(file: FontFile, size_px: f32, features: &[Feature]) -> Option<Self> {
         let font = FontRef::from_index(&file.bytes, file.index as usize)?;
         let upem = f32::from(font.metrics(&[]).units_per_em.max(1));
         let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = file.bytes.clone();
+        let shaper = harfrust::Font::new(blob, file.index)?;
+        let mut ascii = [0u16; 128];
+        if features.is_empty() {
+            let map = font.charmap();
+            for (b, slot) in ascii.iter_mut().enumerate().skip(0x20).take(0x5F) {
+                *slot = map.map(b as u8 as char);
+            }
+        } else {
+            // Respect single-character features (e.g. `zero`, `ss01`) by
+            // shaping each printable ASCII character once at load time.
+            let shaper_font = ShaperFont::new(&shaper);
+            let mut buf = Buffer::new();
+            for (b, slot) in ascii.iter_mut().enumerate().skip(0x20).take(0x5F) {
+                let bytes = [b as u8];
+                let Ok(s) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                buf.clear();
+                buf.push_str(s);
+                buf.guess_segment_properties();
+                buf.set_direction(Direction::LeftToRight);
+                let opts = ShapeOptions::new().features(features);
+                if harfrust::shape(&shaper_font, &mut buf, opts).is_ok()
+                    && buf.glyph_infos().len() == 1
+                {
+                    let info = buf.glyph_infos()[0];
+                    let pos = buf.glyph_positions()[0];
+                    if pos.x_offset == 0 && pos.y_offset == 0 {
+                        *slot = u16::try_from(info.glyph_id).unwrap_or(0);
+                    }
+                }
+            }
+        }
         Some(Self {
-            shaper: harfrust::Font::new(blob, file.index)?,
+            shaper,
             scale: size_px / upem,
             file,
-            shaped: HashMap::new(),
+            ascii,
+            ascii_slots: [None; 128],
+            ascii_cached: [false; 128],
+            shaped: RunMap::default(),
             plans: Vec::new(),
         })
     }
@@ -227,6 +310,15 @@ pub struct Fonts {
     color_atlas: Atlas,
 }
 
+/// Result of [`Fonts::ascii_glyph`]: direct atlas slot, invisible space, or
+/// needs full shaping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsciiGlyph {
+    Drawn(GlyphSlot),
+    Blank,
+    Fallback,
+}
+
 impl Fonts {
     /// `size_px` is the font size in pixels (points × DPI / 72). `features`
     /// are OpenType settings like `"-calt"` or `"ss01"`, applied on top of
@@ -249,14 +341,14 @@ impl Fonts {
     ) -> Result<Self, Error> {
         let names = ["regular", "bold", "italic", "bold italic"];
         let metrics = cell_metrics(&faces[0], size_px).ok_or(Error::BadFont(names[0]))?;
-        let fonts = faces
-            .into_iter()
-            .zip(names)
-            .map(|(file, name)| FontData::new(file, size_px).ok_or(Error::BadFont(name)))
-            .collect::<Result<_, _>>()?;
         let features = features
             .iter()
             .map(|f| Feature::from_str(f).map_err(|_| Error::BadFeature((*f).to_owned())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let fonts = faces
+            .into_iter()
+            .zip(names)
+            .map(|(file, name)| FontData::new(file, size_px, &features).ok_or(Error::BadFont(name)))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             fonts,
@@ -328,7 +420,8 @@ impl Fonts {
         if let Some(i) = self.fonts.iter().position(|f| f.file.id == file.id) {
             return Some(FontId(i));
         }
-        self.fonts.push(FontData::new(file, self.size_px)?);
+        self.fonts
+            .push(FontData::new(file, self.size_px, &self.features)?);
         Some(FontId(self.fonts.len() - 1))
     }
 
@@ -337,19 +430,103 @@ impl Fonts {
     /// the grid.
     pub fn shape(&mut self, font: FontId, text: &str, out: &mut Vec<ShapedGlyph>) {
         out.clear();
+        if font.0 >= self.fonts.len() {
+            return;
+        }
+        // Pure-ASCII runs in primary monospace faces have no combining marks
+        // and never ligate across ASCII spaces, so we can handle each
+        // space-separated word independently: plain words take a zero-alloc
+        // cmap lookup, and symbol-bearing tokens (`->`, `::`, `0x10`) hit the
+        // per-font run cache at high frequency instead of thrashing on whole
+        // unique lines.
+        if font.0 < PRIMARY_FACES && text.is_ascii() && self.shape_ascii(font, text, out) {
+            return;
+        }
+        out.clear();
+        self.shape_cached(font, text, 0, out);
+    }
+
+    fn shape_ascii(&mut self, font: FontId, text: &str, out: &mut Vec<ShapedGlyph>) -> bool {
+        let bytes = text.as_bytes();
+        let space_gid = self.fonts[font.0].ascii[usize::from(b' ')];
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b' ' {
+                if space_gid == 0 {
+                    return false;
+                }
+                out.push(ShapedGlyph {
+                    glyph_id: space_gid,
+                    cluster: u32::try_from(i).unwrap_or(u32::MAX),
+                    x: 0.0,
+                    y: 0.0,
+                });
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut has_trigger = false;
+            while i < bytes.len() && bytes[i] != b' ' {
+                if is_ligature_ascii(bytes[i]) {
+                    has_trigger = true;
+                }
+                i += 1;
+            }
+            if !has_trigger {
+                let ascii = &self.fonts[font.0].ascii;
+                for (offset, &b) in bytes[start..i].iter().enumerate() {
+                    let glyph_id = ascii[usize::from(b)];
+                    if glyph_id == 0 {
+                        return false;
+                    }
+                    out.push(ShapedGlyph {
+                        glyph_id,
+                        cluster: u32::try_from(start + offset).unwrap_or(u32::MAX),
+                        x: 0.0,
+                        y: 0.0,
+                    });
+                }
+            } else if let Some(word) = text.get(start..i) {
+                self.shape_cached(font, word, u32::try_from(start).unwrap_or(u32::MAX), out);
+            }
+        }
+        true
+    }
+
+    fn shape_cached(
+        &mut self,
+        font: FontId,
+        text: &str,
+        cluster_offset: u32,
+        out: &mut Vec<ShapedGlyph>,
+    ) {
         let Some(data) = self.fonts.get_mut(font.0) else {
             return;
         };
         if let Some(glyphs) = data.shaped.get(text) {
-            out.extend_from_slice(glyphs);
+            if cluster_offset == 0 {
+                out.extend_from_slice(glyphs);
+            } else {
+                out.extend(glyphs.iter().map(|g| ShapedGlyph {
+                    cluster: g.cluster + cluster_offset,
+                    ..*g
+                }));
+            }
             return;
         }
         if data.shaped.len() >= SHAPE_CACHE_RUNS {
             data.shaped.clear();
         }
+        let before = out.len();
         self.shape_uncached(font, text, out);
+        let added = out[before..].to_vec();
+        if cluster_offset != 0 {
+            for g in &mut out[before..] {
+                g.cluster += cluster_offset;
+            }
+        }
         if let Some(data) = self.fonts.get_mut(font.0) {
-            data.shaped.insert(text.to_owned(), out.clone());
+            data.shaped.insert(text.to_owned(), added);
         }
     }
 
@@ -439,6 +616,31 @@ impl Fonts {
             top: self.metrics.baseline as i32,
             color: false,
         })
+    }
+
+    /// Direct atlas lookup for a printable ASCII byte in a primary face,
+    /// bypassing both shaping and the per-glyph hash map.
+    pub fn ascii_glyph(&mut self, font: FontId, byte: u8) -> AsciiGlyph {
+        let idx = usize::from(byte);
+        let Some(data) = self.fonts.get(font.0) else {
+            return AsciiGlyph::Fallback;
+        };
+        if idx >= 128 {
+            return AsciiGlyph::Fallback;
+        }
+        if data.ascii_cached[idx] {
+            return data.ascii_slots[idx].map_or(AsciiGlyph::Blank, AsciiGlyph::Drawn);
+        }
+        let glyph_id = data.ascii[idx];
+        if glyph_id == 0 {
+            return AsciiGlyph::Fallback;
+        }
+        let slot = self.glyph(font, glyph_id, 1);
+        if let Some(data) = self.fonts.get_mut(font.0) {
+            data.ascii_slots[idx] = slot;
+            data.ascii_cached[idx] = true;
+        }
+        slot.map_or(AsciiGlyph::Blank, AsciiGlyph::Drawn)
     }
 
     /// Rasterize a glyph for a cluster `cells` wide into the atlas on first
@@ -600,6 +802,27 @@ mod tests {
             None,
             "space has no pixels"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_harfrust() -> Result<(), crate::Error> {
+        let mut fonts = Fonts::new(16.0, &[], Box::new(NoFallback))?;
+        let mut fast = Vec::new();
+        let mut shaped = Vec::new();
+        let samples = [
+            "Hello, world 0123456789 ABCDEFGHIJKLMNOPQRSTUVWYZ abcdefghijklmnopqrstuvwyz",
+            "1234: lorem -> ipsum != 0xFF 12:34 (foo, bar) <= >= == ::",
+            "   leading and trailing spaces   ",
+        ];
+        for sample in samples {
+            for face in [Face::Regular, Face::Bold, Face::Italic, Face::BoldItalic] {
+                fonts.shape(face.into(), sample, &mut fast);
+                shaped.clear();
+                fonts.shape_uncached(face.into(), sample, &mut shaped);
+                assert_eq!(fast, shaped, "mismatch on {face:?} for {sample:?}");
+            }
+        }
         Ok(())
     }
 }

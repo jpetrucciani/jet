@@ -36,6 +36,12 @@ const PREFERRED: &[&str] = &[
 
 pub struct SystemFonts {
     collection: IDWriteFontCollection,
+    /// Pre-resolved index for `EMOJI`, if installed.
+    emoji_family: Option<u32>,
+    /// Pre-resolved indices for `PREFERRED`, in priority order.
+    preferred: Vec<u32>,
+    /// Cached `IDWriteFontFamily` COM objects by family index.
+    families: Vec<Option<windows::Win32::Graphics::DirectWrite::IDWriteFontFamily>>,
     /// Bytes per file path, shared by faces of one collection file.
     files: HashMap<String, Arc<Vec<u8>>>,
 }
@@ -45,14 +51,31 @@ impl SystemFonts {
         let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let mut collection = None;
         unsafe { factory.GetSystemFontCollection(&mut collection, false)? };
-        Ok(Self {
-            collection: collection.ok_or_else(windows::core::Error::empty)?,
+        let collection = collection.ok_or_else(windows::core::Error::empty)?;
+        let count = unsafe { collection.GetFontFamilyCount() } as usize;
+        let mut system = Self {
+            collection,
+            emoji_family: None,
+            preferred: Vec::with_capacity(PREFERRED.len()),
+            families: vec![None; count],
             files: HashMap::new(),
-        })
+        };
+        system.emoji_family = system.family_index(EMOJI);
+        for name in PREFERRED {
+            if let Some(index) = system.family_index(name) {
+                system.preferred.push(index);
+            }
+        }
+        Ok(system)
     }
 
-    fn matching(&self, family: u32, bold: bool, italic: bool) -> Option<IDWriteFont> {
-        let family = unsafe { self.collection.GetFontFamily(family) }.ok()?;
+    fn matching(&mut self, family: u32, bold: bool, italic: bool) -> Option<IDWriteFont> {
+        let idx = family as usize;
+        let slot = self.families.get_mut(idx)?;
+        if slot.is_none() {
+            *slot = unsafe { self.collection.GetFontFamily(family) }.ok();
+        }
+        let family = slot.as_ref()?;
         let weight = if bold {
             DWRITE_FONT_WEIGHT_BOLD
         } else {
@@ -117,22 +140,37 @@ impl SystemFonts {
 
 impl Fallback for SystemFonts {
     fn find(&mut self, c: char, bold: bool, italic: bool, emoji: bool) -> Option<FontFile> {
-        let has = |font: &IDWriteFont| {
-            unsafe { font.HasCharacter(u32::from(c)) }.is_ok_and(|has| has.as_bool())
-        };
-        let emoji = emoji.then_some(EMOJI);
-        let preferred = emoji
-            .iter()
-            .chain(PREFERRED)
-            .filter_map(|name| self.family_index(name));
-        let all = 0..unsafe { self.collection.GetFontFamilyCount() };
-        let font = preferred
-            .chain(all)
-            .filter_map(|family| self.matching(family, bold, italic))
-            .find(has)?;
-        // DirectWrite says yes for some synthesized or remote faces; make
-        // sure the file we read really has the glyph.
-        self.load(&font).filter(|file| file.has_char(c))
+        let code = u32::from(c);
+        let has =
+            |font: &IDWriteFont| unsafe { font.HasCharacter(code) }.is_ok_and(|has| has.as_bool());
+        if emoji
+            && let Some(family) = self.emoji_family
+            && let Some(font) = self.matching(family, bold, italic).filter(has)
+            && let Some(file) = self.load(&font).filter(|file| file.has_char(c))
+        {
+            return Some(file);
+        }
+        let preferred_len = self.preferred.len();
+        for i in 0..preferred_len {
+            let family = self.preferred[i];
+            if let Some(font) = self.matching(family, bold, italic).filter(has)
+                && let Some(file) = self.load(&font).filter(|file| file.has_char(c))
+            {
+                return Some(file);
+            }
+        }
+        let total = self.families.len() as u32;
+        for family in 0..total {
+            if self.preferred.contains(&family) {
+                continue;
+            }
+            if let Some(font) = self.matching(family, bold, italic).filter(has)
+                && let Some(file) = self.load(&font).filter(|file| file.has_char(c))
+            {
+                return Some(file);
+            }
+        }
+        None
     }
 }
 
