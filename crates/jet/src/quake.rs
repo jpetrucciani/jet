@@ -25,7 +25,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, CreateMutexW, GetCurrentThreadId, OpenProcess, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
     RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -38,14 +41,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
     GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
-    KBDLLHOOKSTRUCT, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PM_NOREMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_COPYDATA, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    KBDLLHOOKSTRUCT, KillTimer, LoadIconW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_COPYDATA, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -212,13 +215,41 @@ pub const AUTOSTART: &str = "--autostart";
 /// [NAME]`.
 pub const WINDOW: &str = "--window";
 
+/// How long `uninstall` / installer restart waits for the old coordinator to exit.
+const QUIT_WAIT_MS: u32 = 5_000;
+
+/// Ask the running coordinator to quit and wait until its process exits so
+/// its HWND, tray icon and `Local\jet-quake` mutex are gone before the
+/// installer removes files or starts the new one.
+fn quit_running() {
+    let Some(hwnd) = running() else {
+        return;
+    };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let process = (pid != 0 && pid != std::process::id())
+        .then(|| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok())
+        .flatten();
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0)) };
+    if let Some(handle) = process {
+        let _ = unsafe { WaitForSingleObject(handle, QUIT_WAIT_MS) };
+        let _ = unsafe { CloseHandle(handle) };
+    }
+}
+
 /// Undo autostart for an uninstall: drop the sign-in entry and quit the
 /// running quake, so nothing points at or holds the files being removed.
 pub fn uninstall() {
     let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE) };
-    if let Some(hwnd) = running() {
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0)) };
-    }
+    quit_running();
+}
+
+/// Installer post-install hook (`jet quake --autostart`): finish quitting any
+/// lingering coordinator from an older version or same-version reinstall, then
+/// apply `quake.autostart` on the newly installed `jet.exe`.
+pub fn install_autostart(on: bool) -> Result<(), String> {
+    quit_running();
+    autostart(on)
 }
 
 /// `quake.autostart`: have `jet quake` (this jet.exe) run at sign-in, and
@@ -302,11 +333,27 @@ impl QuakeWindow {
     }
 }
 
+/// Claim the coordinator mutex, waiting briefly if an exiting coordinator has
+/// already destroyed its window (`running().is_none()`) and is releasing the
+/// mutex handle during process teardown.
+fn take_coordinator_claim() -> Option<Claim> {
+    for attempt in 0..20 {
+        if let Some(claim) = Claim::take(None) {
+            return Some(claim);
+        }
+        if running().is_some() || attempt == 19 {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    None
+}
+
 /// What `jet quake [NAME]` runs: the coordinator, or with one running, a
 /// toggle of the first window's group (or window `name`) by it. Hidden
 /// with `background` until a hotkey, else shown at once.
 pub fn coordinate(background: bool, name: Option<String>) -> Result<(), BoxError> {
-    let Some(_claim) = Claim::take(None) else {
+    let Some(_claim) = take_coordinator_claim() else {
         if !background {
             signal_running(name.as_deref());
         }
@@ -657,7 +704,9 @@ impl Coordinator {
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = WM_APP_TRAY;
         data.hIcon = self.icon;
-        for (slot, unit) in data.szTip.iter_mut().zip("jet quake".encode_utf16()) {
+        let tip = format!("jet quake {}", env!("CARGO_PKG_VERSION"));
+        let room = data.szTip.len().saturating_sub(1);
+        for (slot, unit) in data.szTip.iter_mut().take(room).zip(tip.encode_utf16()) {
             *slot = unit;
         }
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
@@ -674,13 +723,16 @@ impl Coordinator {
         }
     }
 
-    /// The tray's right-click menu: a window to show or hide, or quit.
-    /// Runs its own message loop.
+    /// The tray's right-click menu: version header, a window to show or hide,
+    /// or quit. Runs its own message loop.
     fn tray_menu(&mut self) {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
         let mut added = true;
+        let version = HSTRING::from(format!("jet {}", env!("CARGO_PKG_VERSION")));
+        added &= unsafe { AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &version) }.is_ok();
+        added &= unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }.is_ok();
         for (i, (name, _)) in self.windows.iter().enumerate() {
             let label = match name {
                 Some(name) => HSTRING::from(format!("Show / hide {name}")),

@@ -96,7 +96,7 @@ fn main() -> ExitCode {
             // A config that doesn't load: the default, on.
             let config = jet_config::load(&jet_config::Dirs::from_env());
             let on = config.map_or(true, |l| l.config.quake.autostart);
-            return match quake::autostart(on) {
+            return match quake::install_autostart(on) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::FAILURE,
             };

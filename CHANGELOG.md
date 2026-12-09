@@ -2,6 +2,11 @@
 
 What changed in each release of jet and jetmux, newest first. Link to a version by its heading, dots dropped: `CHANGELOG.md#011` is [0.1.1](#011). A release's GitHub notes start with its section here.
 
+## 0.1.11
+
+- Windows: MSI upgrades and reinstalls now wait for the old `jet quake` coordinator to exit before restarting it, fixing a race where quake could be left stopped after upgrading.
+- Windows: the `jet quake` tray icon tooltip and right-click menu now show the running jet version.
+
 ## 0.1.10
 
 - Faster terminal rendering and redraws (~1.7–2.5× faster full-screen frames): compact GPU glyph and quad instances, merged contiguous background, underline and strikethrough runs, a direct ASCII shaping and lookup path, fewer per-cell VT snapshot queries, and skipped empty draws and redundant full-screen background fills.
