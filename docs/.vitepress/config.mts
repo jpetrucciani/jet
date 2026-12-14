@@ -48,6 +48,7 @@ export default defineConfig({
         text: 'Mobile',
         items: [
           { text: 'jet for iOS', link: '/ios' },
+          { text: 'Privacy Policy', link: '/privacy' },
         ],
       },
       {

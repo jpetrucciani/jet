@@ -65,16 +65,23 @@
       </Directory>
     </Directory>
 
-    <!-- On removal (uninstall, or an upgrade replacing this version): drop
-         quake's sign-in entry and quit it, so nothing points at or holds
-         the files. Once installed (an upgrade too): the new jet puts the
-         entry back and starts quake, unless quake.autostart is off. -->
-    <CustomAction Id="QuakeUninstall" FileKey="jet.exe" ExeCommand="quake --uninstall"
+    <!-- Before InstallValidate (on uninstall, repair, or upgrade from an older
+         version): drop quake's sign-in entry and quit the coordinator and its
+         quake windows, so Restart Manager doesn't hit them with WM_CLOSE or
+         see them holding the files. Uses a Property (MSI Type 51 + Type 50)
+         instead of FileKey so it runs the already-installed jet.exe before
+         InstallFiles during a MajorUpgrade. Once installed (an upgrade too):
+         the new jet puts the entry back and starts quake, unless
+         quake.autostart is off. -->
+    <CustomAction Id="SetJetExe" Property="JET_EXE" Value="[INSTALLDIR]jet.exe"
+                  Execute="immediate"/>
+    <CustomAction Id="QuakeUninstall" Property="JET_EXE" ExeCommand="quake --uninstall"
                   Execute="immediate" Return="ignore"/>
     <CustomAction Id="QuakeAutostart" FileKey="jet.exe" ExeCommand="quake --autostart"
-                  Execute="immediate" Return="asyncNoWait"/>
+                  Execute="immediate" Return="ignore"/>
     <InstallExecuteSequence>
-      <Custom Action="QuakeUninstall" Before="InstallInitialize">REMOVE="ALL"</Custom>
+      <Custom Action="SetJetExe" After="CostFinalize">Installed OR WIX_UPGRADE_DETECTED</Custom>
+      <Custom Action="QuakeUninstall" After="MigrateFeatureStates">Installed OR WIX_UPGRADE_DETECTED</Custom>
       <Custom Action="QuakeAutostart" After="InstallFinalize">NOT REMOVE="ALL"</Custom>
     </InstallExecuteSequence>
 

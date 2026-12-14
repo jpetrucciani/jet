@@ -2,6 +2,11 @@
 
 What changed in each release of jet and jetmux, newest first. Link to a version by its heading, dots dropped: `CHANGELOG.md#011` is [0.1.1](#011). A release's GitHub notes start with its section here.
 
+## 0.1.12
+
+- Windows: MSI upgrades, repairs, and uninstalls now stop `jet quake` and its quake windows before `InstallValidate` (avoiding Restart Manager's files-in-use prompt), handle `WM_CLOSE`/`WM_ENDSESSION` cleanly so neither the coordinator nor quake windows can hang behind an upgrade, recover from a lingering windowless coordinator left by an older version, and wait for quake to finish restarting before the installer exits.
+- Faster frame building on sparse and plain-background screens (up to 1.4–2.4× faster `build` on wide 300×80 grids) by skipping the background/decoration pass on unstyled rows, stopping text layout at the last non-blank cell, and avoiding iterator overhead when snapshotting blank cells.
+
 ## 0.1.11
 
 - Windows: MSI upgrades and reinstalls now wait for the old `jet quake` coordinator to exit before restarting it, fixing a race where quake could be left stopped after upgrading.

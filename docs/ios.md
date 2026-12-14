@@ -16,3 +16,11 @@
 ## Using jetmux Roaming from iOS
 
 Install `jetmux` on your remote host (see [Getting Started](/getting-started) and [Roaming](/jetmux-sessions#roaming)) and ensure UDP ports `60001–61000` are reachable directly from your device (for example over Tailscale or a local network). When roaming is enabled for a host in `jet` for iOS, SSH is used only to bootstrap `jetmux remote-serve`, and the session continues over UDP across backgrounding and network changes.
+
+## Support
+
+Need help, found a bug, or have a feature request for `jet` on iOS?
+
+- **GitHub Issues:** [github.com/jpetrucciani/jet/issues](https://github.com/jpetrucciani/jet/issues)
+- **Email:** [support@gemologic.dev](mailto:support@gemologic.dev)
+- **Privacy Policy:** [jet.gemologic.dev/privacy](/privacy)

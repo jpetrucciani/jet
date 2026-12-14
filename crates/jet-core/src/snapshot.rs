@@ -110,6 +110,14 @@ pub struct Cell {
     pub width: Width,
 }
 
+impl Cell {
+    /// Whether this cell carries any grapheme text (false for blank cells).
+    #[inline]
+    pub fn has_text(self) -> bool {
+        self.text_len != 0
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Line {
     pub cells: Vec<Cell>,
@@ -141,8 +149,12 @@ fn clusters(text: &str) -> Vec<(Vec<char>, usize)> {
 
 impl Line {
     /// The grapheme cluster in cell `x`; empty for blank cells.
+    #[inline]
     pub fn cell_text(&self, x: usize) -> &str {
         self.cells.get(x).map_or("", |cell| {
+            if cell.text_len == 0 {
+                return "";
+            }
             let start = cell.text_start as usize;
             self.text
                 .get(start..start + usize::from(cell.text_len))
@@ -361,6 +373,20 @@ impl Line {
         self.text.extend(text);
         cell.text_start = u32::try_from(start).unwrap_or(u32::MAX);
         cell.text_len = u16::try_from(self.text.len() - start).unwrap_or(0);
+        self.cells.push(cell);
+    }
+
+    #[inline]
+    pub(crate) fn push_char(&mut self, mut cell: Cell, ch: Option<char>) {
+        if let Some(c) = ch {
+            let start = self.text.len();
+            self.text.push(c);
+            cell.text_start = u32::try_from(start).unwrap_or(u32::MAX);
+            cell.text_len = c.len_utf8() as u16;
+        } else {
+            cell.text_start = 0;
+            cell.text_len = 0;
+        }
         self.cells.push(cell);
     }
 }

@@ -118,6 +118,13 @@ pub fn foreground(pid: u32) -> Option<Process> {
     }
 }
 
+/// Processes whose executable file name matches `name` (case-insensitively),
+/// with their command lines when readable.
+#[cfg(windows)]
+pub fn processes_named(name: &str) -> Vec<Process> {
+    windows_proc::named(name)
+}
+
 /// Linux says which process group has the terminal: the job in front, as
 /// the shell's `/proc/<pid>/stat` reports it.
 #[cfg(target_os = "linux")]
@@ -330,6 +337,20 @@ mod windows_proc {
         })
     }
 
+    pub fn named(exe: &str) -> Vec<Process> {
+        let Some(all) = processes() else {
+            return Vec::new();
+        };
+        all.into_iter()
+            .filter(|e| e.name.eq_ignore_ascii_case(exe))
+            .map(|e| Process {
+                command_line: read_string(e.pid, COMMAND_LINE).unwrap_or_default(),
+                pid: e.pid,
+                name: e.name,
+            })
+            .collect()
+    }
+
     /// Down from `root`, always to the newest child, while there is one.
     /// Children must be younger than their parent: pids get reused.
     fn newest_descendant(all: &[Entry], root: u32) -> Option<u32> {
@@ -440,6 +461,10 @@ mod windows_proc {
 
     pub fn foreground(_: u32) -> Option<crate::Process> {
         None
+    }
+
+    pub fn named(_: &str) -> Vec<crate::Process> {
+        Vec::new()
     }
 }
 

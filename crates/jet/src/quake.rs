@@ -9,6 +9,8 @@
 
 use std::cell::RefCell;
 use std::error::Error;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use jet_config::{Monitor, Quake, keybinds};
 use jet_core::Mods;
@@ -27,7 +29,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, CreateMutexW, GetCurrentThreadId, OpenProcess, PROCESS_SYNCHRONIZE,
-    WaitForSingleObject,
+    PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -38,19 +40,19 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CallNextHookEx, CreatePopupMenu,
-    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
-    GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HICON, HWND_NOTOPMOST, HWND_TOPMOST,
-    KBDLLHOOKSTRUCT, KillTimer, LoadIconW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PM_NOREMOVE,
-    PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
+    FindWindowW, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HICON, HWND_NOTOPMOST,
+    HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LoadIconW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
     RegisterWindowMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_COPYDATA, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
+    TrackPopupMenu, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
+    WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 use crate::app::ConfigFile;
 use crate::keymap;
@@ -116,6 +118,21 @@ fn find(class: &HSTRING) -> Option<HWND> {
 /// The running coordinator's window, if one is.
 fn running() -> Option<HWND> {
     unsafe { FindWindowW(CLASS, PCWSTR::null()) }.ok()
+}
+
+/// Every running quake window (`jet-quake:...`).
+fn quake_windows() -> Vec<HWND> {
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if is_quake_window(hwnd) {
+            // SAFETY: lparam points to `windows` for the duration of EnumWindows.
+            let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+            out.push(hwnd);
+        }
+        BOOL::from(true)
+    }
+    let mut windows = Vec::new();
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut windows as isize)) };
+    windows
 }
 
 /// Held while this process is the one coordinator, or the one process of
@@ -215,26 +232,139 @@ pub const AUTOSTART: &str = "--autostart";
 /// [NAME]`.
 pub const WINDOW: &str = "--window";
 
-/// How long `uninstall` / installer restart waits for the old coordinator to exit.
+/// How long `uninstall` / installer restart waits for the old coordinator and
+/// quake windows to exit.
 const QUIT_WAIT_MS: u32 = 5_000;
+/// How long to wait for a windowless coordinator to finish starting or exiting
+/// before concluding it is a stuck zombie process from an older version.
+const ZOMBIE_GRACE_MS: u64 = 500;
 
-/// Ask the running coordinator to quit and wait until its process exits so
-/// its HWND, tray icon and `Local\jet-quake` mutex are gone before the
-/// installer removes files or starts the new one.
-fn quit_running() {
-    let Some(hwnd) = running() else {
-        return;
-    };
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    let process = (pid != 0 && pid != std::process::id())
-        .then(|| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok())
-        .flatten();
-    let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0)) };
-    if let Some(handle) = process {
-        let _ = unsafe { WaitForSingleObject(handle, QUIT_WAIT_MS) };
+/// Post `WM_APP_QUIT` to every window in `hwnds` and wait until all owning
+/// processes exit, up to `deadline`.
+fn quit_hwnds(hwnds: &[HWND], deadline: Instant) {
+    let me = std::process::id();
+    let mut pids = Vec::new();
+    let mut handles = Vec::new();
+    for &hwnd in hwnds {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != 0 && pid != me && !pids.contains(&pid) {
+            pids.push(pid);
+            if let Ok(handle) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+                handles.push(handle);
+            }
+        }
+    }
+    for &hwnd in hwnds {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+    for handle in handles {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
+        let _ = unsafe { WaitForSingleObject(handle, ms) };
         let _ = unsafe { CloseHandle(handle) };
     }
+}
+
+/// If `Local\jet-quake` is still held with no `jet-quake` window (for example,
+/// an older coordinator whose window was destroyed by Restart Manager's
+/// `WM_CLOSE` while its message loop stayed stuck in `GetMessageW`), terminate
+/// that stuck coordinator process so the new one can start.
+fn reap_zombie_coordinator(deadline: Instant) {
+    if Claim::take(None).is_some() {
+        return;
+    }
+    let grace = (Instant::now() + Duration::from_millis(ZOMBIE_GRACE_MS)).min(deadline);
+    while Instant::now() < grace {
+        if let Some(hwnd) = running() {
+            quit_hwnds(&[hwnd], deadline);
+            if Claim::take(None).is_some() {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        if Claim::take(None).is_some() {
+            return;
+        }
+    }
+    if running().is_some() {
+        return;
+    }
+    let me = std::process::id();
+    for proc in jet_pty::processes_named("jet.exe") {
+        if proc.pid == me || !is_coordinator_command_line(&proc.command_line) {
+            continue;
+        }
+        let Ok(handle) =
+            (unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, proc.pid) })
+        else {
+            continue;
+        };
+        let _ = unsafe { TerminateProcess(handle, 0) };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
+        let _ = unsafe { WaitForSingleObject(handle, ms) };
+        let _ = unsafe { CloseHandle(handle) };
+    }
+}
+
+/// Split a Windows command line into arguments (enough to inspect `jet.exe`'s
+/// own arguments).
+fn split_windows_args(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut chars = cmd.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut arg = String::new();
+        let mut in_quotes = false;
+        for c in chars.by_ref() {
+            match c {
+                '"' => in_quotes = !in_quotes,
+                c if c.is_whitespace() && !in_quotes => break,
+                c => arg.push(c),
+            }
+        }
+        args.push(arg);
+    }
+    args
+}
+
+/// Whether `command_line` is a `jet quake` coordinator invocation (not a
+/// regular window, quake window `--window`, `--uninstall`, or `--autostart`).
+fn is_coordinator_command_line(command_line: &str) -> bool {
+    let args = split_windows_args(command_line);
+    let Some(rest) = args.get(1..) else {
+        return false;
+    };
+    if rest.first().map(String::as_str) != Some("quake") {
+        return false;
+    }
+    !rest[1..].iter().any(|a| {
+        matches!(
+            a.as_str(),
+            WINDOW | UNINSTALL | AUTOSTART | "-h" | "--help" | "-V" | "--version"
+        )
+    })
+}
+
+/// Ask the running coordinator and all quake windows to quit and wait until
+/// their processes exit so their HWNDs, tray icon, file locks and mutexes are
+/// gone before the installer removes files or starts the new one.
+fn quit_running() {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(QUIT_WAIT_MS));
+    let mut targets = quake_windows();
+    if let Some(hwnd) = running() {
+        targets.insert(0, hwnd);
+    }
+    if !targets.is_empty() {
+        quit_hwnds(&targets, deadline);
+    }
+    reap_zombie_coordinator(deadline);
 }
 
 /// Undo autostart for an uninstall: drop the sign-in entry and quit the
@@ -245,8 +375,8 @@ pub fn uninstall() {
 }
 
 /// Installer post-install hook (`jet quake --autostart`): finish quitting any
-/// lingering coordinator from an older version or same-version reinstall, then
-/// apply `quake.autostart` on the newly installed `jet.exe`.
+/// lingering coordinator or quake windows from an older version or same-version
+/// reinstall, then apply `quake.autostart` on the newly installed `jet.exe`.
 pub fn install_autostart(on: bool) -> Result<(), String> {
     quit_running();
     autostart(on)
@@ -264,6 +394,9 @@ pub fn autostart(on: bool) -> Result<(), String> {
     if running().is_none() {
         std::process::Command::new(&exe)
             .args(["quake", crate::app::BACKGROUND])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("quake.autostart: starting jet quake: {e}"))?;
     }
@@ -333,18 +466,23 @@ impl QuakeWindow {
     }
 }
 
-/// Claim the coordinator mutex, waiting briefly if an exiting coordinator has
-/// already destroyed its window (`running().is_none()`) and is releasing the
-/// mutex handle during process teardown.
-fn take_coordinator_claim() -> Option<Claim> {
+/// Claim the mutex for the coordinator (`None`) or a quake window
+/// (`Some(name)`), waiting briefly if an exiting process has already destroyed
+/// its window and is releasing the mutex handle during process teardown.
+pub fn take_claim(window: Option<Option<&str>>) -> Option<Claim> {
+    let class = window.map(window_class);
+    let exists = || match &class {
+        None => running().is_some(),
+        Some(class) => find(class).is_some(),
+    };
     for attempt in 0..20 {
-        if let Some(claim) = Claim::take(None) {
+        if let Some(claim) = Claim::take(window) {
             return Some(claim);
         }
-        if running().is_some() || attempt == 19 {
+        if exists() || attempt == 19 {
             return None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(25));
     }
     None
 }
@@ -353,7 +491,7 @@ fn take_coordinator_claim() -> Option<Claim> {
 /// toggle of the first window's group (or window `name`) by it. Hidden
 /// with `background` until a hotkey, else shown at once.
 pub fn coordinate(background: bool, name: Option<String>) -> Result<(), BoxError> {
-    let Some(_claim) = take_coordinator_claim() else {
+    let Some(_claim) = take_claim(None) else {
         if !background {
             signal_running(name.as_deref());
         }
@@ -488,11 +626,22 @@ unsafe extern "system" fn coordinator_proc(
     let Some(cell) = (unsafe { ptr.as_ref() }) else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
-    // Re-entered from the tray menu's own loop: default handling.
-    let handled = cell
-        .try_borrow_mut()
-        .ok()
-        .and_then(|mut c| c.handle(msg, wparam, lparam));
+    let handled = match cell.try_borrow_mut() {
+        Ok(mut c) => c.handle(msg, wparam, lparam),
+        // Re-entered from the tray menu's own loop: still honor shutdown
+        // requests so WM_CLOSE / WM_ENDSESSION never leave a zombie process.
+        Err(_)
+            if matches!(msg, WM_APP_QUIT | WM_CLOSE | WM_DESTROY)
+                || (msg == WM_ENDSESSION && wparam.0 != 0) =>
+        {
+            for hwnd in quake_windows() {
+                post_to(hwnd, WM_APP_QUIT, 0);
+            }
+            unsafe { PostQuitMessage(0) };
+            Some(LRESULT(0))
+        }
+        Err(_) => None,
+    };
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
@@ -523,7 +672,8 @@ impl Coordinator {
                     self.apply();
                 }
             }
-            WM_APP_QUIT => self.quit(),
+            WM_APP_QUIT | WM_CLOSE | WM_DESTROY => self.quit(),
+            WM_ENDSESSION if wparam.0 != 0 => self.quit(),
             msg if msg == self.taskbar_created => self.add_tray_icon(),
             _ => return None,
         }
@@ -693,8 +843,8 @@ impl Coordinator {
 
     /// Quit the quake windows and then itself.
     fn quit(&self) {
-        for (name, _) in &self.windows {
-            post(name.as_deref(), WM_APP_QUIT, 0);
+        for hwnd in quake_windows() {
+            post_to(hwnd, WM_APP_QUIT, 0);
         }
         unsafe { PostQuitMessage(0) };
     }
@@ -1035,4 +1185,40 @@ fn come_forward(hwnd: HWND) {
 
 pub fn hide(hwnd: HWND) {
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_coordinator_command_line;
+
+    #[test]
+    fn identifies_coordinator_command_lines() {
+        assert!(is_coordinator_command_line(
+            r#""C:\Users\me\AppData\Local\Programs\jet\jet.exe" quake --background"#
+        ));
+        assert!(is_coordinator_command_line(
+            r#""C:\Program Files\jet\jet.exe" quake"#
+        ));
+        assert!(is_coordinator_command_line("jet.exe quake left"));
+
+        assert!(!is_coordinator_command_line(""));
+        assert!(!is_coordinator_command_line(
+            r#""C:\Program Files\jet\jet.exe""#
+        ));
+        assert!(!is_coordinator_command_line(
+            r#""C:\Users\me\jet.exe" quake --window"#
+        ));
+        assert!(!is_coordinator_command_line(
+            r#""C:\Users\me\jet.exe" quake --window left --background"#
+        ));
+        assert!(!is_coordinator_command_line(
+            r#""C:\Users\me\jet.exe" quake --uninstall"#
+        ));
+        assert!(!is_coordinator_command_line(
+            r#""C:\Users\me\jet.exe" quake --autostart"#
+        ));
+        assert!(!is_coordinator_command_line(
+            r#""C:\Users\me\jet.exe" -e quake"#
+        ));
+    }
 }

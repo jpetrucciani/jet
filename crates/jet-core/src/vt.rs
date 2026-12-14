@@ -1329,7 +1329,7 @@ impl VtCore {
                     {
                         out.flags.set(CellFlags::SELECTED, is_selected);
                         x = x.saturating_add(1);
-                        line.push(out, ch);
+                        line.push_char(out, ch);
                         continue;
                     }
                     let tag = raw.content_tag()?;
@@ -1401,7 +1401,7 @@ impl VtCore {
                                 prev_raw = Some((raw, out, c));
                             }
                             out.flags.set(CellFlags::SELECTED, is_selected);
-                            line.push(out, c);
+                            line.push_char(out, c);
                         }
                         CellContentTag::CodepointGrapheme => {
                             prev_raw = None;
@@ -1415,7 +1415,7 @@ impl VtCore {
                                 prev_raw = Some((raw, out, None));
                             }
                             out.flags.set(CellFlags::SELECTED, is_selected);
-                            line.push(out, None);
+                            line.push_char(out, None);
                         }
                     }
                 }

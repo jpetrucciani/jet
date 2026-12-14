@@ -322,9 +322,29 @@ impl Frame {
         let (snap, line, m) = (ctx.snap, ctx.line, ctx.m);
         let cw = m.width as f32;
         let ch = m.height as f32;
+        let default_fg = pack_rgb(snap.colors.foreground, 255);
         let mut colors = std::mem::take(&mut self.colors);
         colors.clear();
-        colors.extend(line.cells.iter().enumerate().map(|(x, cell)| {
+        colors.reserve(line.cells.len());
+        let mut has_decor = false;
+        let mut last_text = 0usize;
+        for (x, cell) in line.cells.iter().enumerate() {
+            if cell.has_text() {
+                last_text = x + 1;
+            }
+            if cell.flags == CellFlags::default()
+                && cell.bg.is_none()
+                && ctx.block_cursor != Some(x)
+            {
+                if cell.underline != Underline::None {
+                    has_decor = true;
+                }
+                colors.push(CellColors {
+                    fg: cell.fg.map_or(default_fg, |c| pack_rgb(c, 255)),
+                    bg: None,
+                });
+                continue;
+            }
             let fg = cell.fg.unwrap_or(snap.colors.foreground);
             let inverse = cell.flags.contains(CellFlags::INVERSE);
             let (mut fg, mut bg) = if inverse {
@@ -351,122 +371,135 @@ impl Frame {
                 });
                 fg = ctx.selection.foreground.unwrap_or(fg);
             }
-            CellColors {
+            if bg.is_some()
+                || cell.underline != Underline::None
+                || cell.flags.contains(CellFlags::STRIKETHROUGH)
+            {
+                has_decor = true;
+            }
+            colors.push(CellColors {
                 fg: pack_rgb(fg, alpha),
                 bg,
-            }
-        }));
-
-        let thick = m.underline_thickness as f32;
-        let underline_y = ctx.top + m.underline_y as f32;
-        let double_y = ctx.top + (m.underline_y + 2 * m.underline_thickness) as f32;
-        let strike_y = ctx.top + m.strikeout_y as f32;
-        let mut bg_run: Option<QuadRun> = None;
-        let mut underline_run: Option<QuadRun> = None;
-        let mut double_run: Option<QuadRun> = None;
-        let mut strike_run: Option<QuadRun> = None;
-
-        for (x, (cell, color)) in line.cells.iter().zip(&colors).enumerate() {
-            // A wide cell's spacer is covered by the cell itself.
-            if cell.width == Width::Spacer {
-                continue;
-            }
-            let left = ctx.left + x as f32 * cw;
-            let span = if cell.width == Width::Wide { 2.0 } else { 1.0 };
-            let width = cw * span;
-            if let Some(bg) = color.bg {
-                QuadRun::push(&mut bg_run, left, width, ctx.top, ch, bg, &mut out.under);
-            } else {
-                QuadRun::flush(&mut bg_run, ctx.top, ch, &mut out.under);
-            }
-            let underline = cell
-                .underline_color
-                .map_or(color.fg, |c| pack_rgb(c, color.fg[3]));
-            let decoration = match cell.underline {
-                Underline::None => {
-                    QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
-                    QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
-                    None
-                }
-                Underline::Single => {
-                    QuadRun::push(
-                        &mut underline_run,
-                        left,
-                        width,
-                        underline_y,
-                        thick,
-                        underline,
-                        &mut out.over,
-                    );
-                    QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
-                    None
-                }
-                Underline::Double => {
-                    QuadRun::push(
-                        &mut underline_run,
-                        left,
-                        width,
-                        underline_y,
-                        thick,
-                        underline,
-                        &mut out.over,
-                    );
-                    QuadRun::push(
-                        &mut double_run,
-                        left,
-                        width,
-                        double_y,
-                        thick,
-                        underline,
-                        &mut out.over,
-                    );
-                    None
-                }
-                Underline::Curly => {
-                    QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
-                    QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
-                    Some(Decoration::Curly)
-                }
-                Underline::Dotted => {
-                    QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
-                    QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
-                    Some(Decoration::Dotted)
-                }
-                Underline::Dashed => {
-                    QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
-                    QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
-                    Some(Decoration::Dashed)
-                }
-            };
-            // Cell-sized sprites that tile; one per cell a wide one covers.
-            if let Some(slot) = decoration.and_then(|d| fonts.decoration(d)) {
-                for i in 0..span as u32 {
-                    out.glyphs.push(TextGlyphInstance {
-                        pos: [pack_i16(left + (i * m.width) as f32), pack_i16(ctx.top)],
-                        size: [pack_u16(slot.width), pack_u16(slot.height)],
-                        atlas_pos: [pack_u16(slot.atlas_x), pack_u16(slot.atlas_y)],
-                        color: underline,
-                    });
-                }
-            }
-            if cell.flags.contains(CellFlags::STRIKETHROUGH) {
-                QuadRun::push(
-                    &mut strike_run,
-                    left,
-                    width,
-                    strike_y,
-                    thick,
-                    color.fg,
-                    &mut out.over,
-                );
-            } else {
-                QuadRun::flush(&mut strike_run, strike_y, thick, &mut out.over);
-            }
+            });
         }
-        QuadRun::flush(&mut bg_run, ctx.top, ch, &mut out.under);
-        QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
-        QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
-        QuadRun::flush(&mut strike_run, strike_y, thick, &mut out.over);
+
+        if has_decor {
+            let thick = m.underline_thickness as f32;
+            let underline_y = ctx.top + m.underline_y as f32;
+            let double_y = ctx.top + (m.underline_y + 2 * m.underline_thickness) as f32;
+            let strike_y = ctx.top + m.strikeout_y as f32;
+            let mut bg_run: Option<QuadRun> = None;
+            let mut underline_run: Option<QuadRun> = None;
+            let mut double_run: Option<QuadRun> = None;
+            let mut strike_run: Option<QuadRun> = None;
+
+            for (x, (cell, color)) in line.cells.iter().zip(&colors).enumerate() {
+                // A wide cell's spacer is covered by the cell itself.
+                if cell.width == Width::Spacer {
+                    continue;
+                }
+                let left = ctx.left + x as f32 * cw;
+                let span = if cell.width == Width::Wide { 2.0 } else { 1.0 };
+                let width = cw * span;
+                if let Some(bg) = color.bg {
+                    QuadRun::push(&mut bg_run, left, width, ctx.top, ch, bg, &mut out.under);
+                } else {
+                    QuadRun::flush(&mut bg_run, ctx.top, ch, &mut out.under);
+                }
+                let underline = cell
+                    .underline_color
+                    .map_or(color.fg, |c| pack_rgb(c, color.fg[3]));
+                let decoration = match cell.underline {
+                    Underline::None => {
+                        QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
+                        QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
+                        None
+                    }
+                    Underline::Single => {
+                        QuadRun::push(
+                            &mut underline_run,
+                            left,
+                            width,
+                            underline_y,
+                            thick,
+                            underline,
+                            &mut out.over,
+                        );
+                        QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
+                        None
+                    }
+                    Underline::Double => {
+                        QuadRun::push(
+                            &mut underline_run,
+                            left,
+                            width,
+                            underline_y,
+                            thick,
+                            underline,
+                            &mut out.over,
+                        );
+                        QuadRun::push(
+                            &mut double_run,
+                            left,
+                            width,
+                            double_y,
+                            thick,
+                            underline,
+                            &mut out.over,
+                        );
+                        None
+                    }
+                    Underline::Curly => {
+                        QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
+                        QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
+                        Some(Decoration::Curly)
+                    }
+                    Underline::Dotted => {
+                        QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
+                        QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
+                        Some(Decoration::Dotted)
+                    }
+                    Underline::Dashed => {
+                        QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
+                        QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
+                        Some(Decoration::Dashed)
+                    }
+                };
+                // Cell-sized sprites that tile; one per cell a wide one covers.
+                if let Some(slot) = decoration.and_then(|d| fonts.decoration(d)) {
+                    for i in 0..span as u32 {
+                        out.glyphs.push(TextGlyphInstance {
+                            pos: [pack_i16(left + (i * m.width) as f32), pack_i16(ctx.top)],
+                            size: [pack_u16(slot.width), pack_u16(slot.height)],
+                            atlas_pos: [pack_u16(slot.atlas_x), pack_u16(slot.atlas_y)],
+                            color: underline,
+                        });
+                    }
+                }
+                if cell.flags.contains(CellFlags::STRIKETHROUGH) {
+                    QuadRun::push(
+                        &mut strike_run,
+                        left,
+                        width,
+                        strike_y,
+                        thick,
+                        color.fg,
+                        &mut out.over,
+                    );
+                } else {
+                    QuadRun::flush(&mut strike_run, strike_y, thick, &mut out.over);
+                }
+            }
+            QuadRun::flush(&mut bg_run, ctx.top, ch, &mut out.under);
+            QuadRun::flush(&mut underline_run, underline_y, thick, &mut out.over);
+            QuadRun::flush(&mut double_run, double_y, thick, &mut out.over);
+            QuadRun::flush(&mut strike_run, strike_y, thick, &mut out.over);
+        }
+
+        if last_text == 0 {
+            self.colors = colors;
+            return;
+        }
 
         // Shape runs of same-font cells and pin each cluster to its column.
         // Never-written cells draw nothing, so they end a run instead of
@@ -474,18 +507,18 @@ impl Frame {
         let mut run_font = None;
         self.run_text.clear();
         self.run_cols.clear();
-        for (x, cell) in line.cells.iter().enumerate() {
+        for (x, cell) in line.cells.iter().take(last_text).enumerate() {
             if cell.width == Width::Spacer {
                 continue;
             }
-            let text = line.cell_text(x);
-            if text.is_empty() {
+            if !cell.has_text() {
                 if run_font.is_some() {
                     self.flush_run(run_font, ctx, &colors, fonts, out);
                     run_font = None;
                 }
                 continue;
             }
+            let text = line.cell_text(x);
             // All box/block/braille/Powerline sprites are multi-byte UTF-8.
             if text.len() > 1
                 && let Some(slot) = single_char(text)
